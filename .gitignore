@@ -1,0 +1,24 @@
+__pycache__/
+*.py[cod]
+
+# Keep local runtime data private by default
+trader/*
+
+# Track custom Python runtime modules
+!trader/common/
+!trader/us/
+!trader/india/
+
+trader/common/*
+!trader/common/*.py
+
+trader/us/*
+!trader/us/*.py
+
+trader/india/*
+!trader/india/*.py
+
+# Never upload private trading data
+*.lock
+*.tmp
+*.backup
