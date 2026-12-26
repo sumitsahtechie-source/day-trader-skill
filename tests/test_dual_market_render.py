@@ -521,6 +521,104 @@ class DualMarketWebAndRenderTests(unittest.TestCase):
             httpd.shutdown()
             httpd.server_close()
 
+    def test_bounded_backoff_outage_eod_startup_and_db_gate(self):
+        import io
+        import urllib.error
+        from trader.india.market_data import YahooIndiaProvider
+        from trader.us.paper_runner import YahooUSProvider, parse_us_now
+        import trader.web.__main__ as web_main
+
+        # 1. Bounded exponential backoff (attempt 0 & 1 fail with 429/timeout, attempt 2 succeeds)
+        for cls_prov, now_dt, make_ok in (
+            (YahooUSProvider, parse_us_now("2026-12-07 10:35"), lambda: json.dumps(_make_us_payload("AAPL", _us_breakout_specs(10.0)))),
+            (YahooIndiaProvider, parse_now("2026-12-07 10:20"), lambda: json.dumps(_make_yahoo_v8_payload("RELIANCE", _bullish_breakout_specs(1300.0)))),
+        ):
+            delays = []
+            calls = [0]
+
+            class _Resp(object):
+                def __init__(self, body):
+                    self._body = body.encode("utf-8")
+
+                def read(self):
+                    return self._body
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *a):
+                    return False
+
+            def fake_open(req, timeout=15):
+                calls[0] += 1
+                # Each attempt hits both Yahoo hosts (total 4 failures for 2 failed attempts)
+                if calls[0] <= 4:
+                    raise urllib.error.HTTPError(req.full_url, 429, "Too Many Requests", {}, None)
+                return _Resp(make_ok())
+
+            prov = cls_prov(backoff=1.0, max_retries=2, sleep_fn=delays.append, urlopen_fn=fake_open)
+            sym = "AAPL" if cls_prov is YahooUSProvider else "RELIANCE"
+            res = prov.fetch_hourly_candles(sym, now_utc=now_dt)
+            self.assertTrue(res["ok"], res)
+            self.assertEqual(delays, [1.0, 2.0])
+
+        # 2. Deduplicated outage notifications (India + US) and EOD summaries across restarts
+        class _FailAll(object):
+            name = "failing_provider"
+
+            def fetch_hourly_candles(self, symbol, lookback_days=30, now_utc=None, extra_holidays=None):
+                return {"symbol": symbol, "ok": False, "provider": "failing_provider", "error": "HTTP 503 outage", "candles": []}
+
+        store = SQLiteStore(self.root / "outage_eod.db")
+        ind_p = IndiaPaths(self.root / "ind_o")
+        us_p = USPaths(self.root / "us_o")
+        ind_p.ensure_state_dir()
+        us_p.ensure_state_dir()
+        svc = DualMarketService(
+            store=store, india_paths=ind_p, us_paths=us_p,
+            india_provider=_FailAll(), us_provider=_FailAll(),
+            notify_urlopen_fn=self.fake_urlopen,
+        )
+
+        # Outage during active NSE slot (10:20 IST) and US slot (10:35 ET)
+        svc.cron_tick(now_utc=parse_now("2026-12-07 10:20"), notify=True)
+        svc.cron_tick(now_utc=parse_us_now("2026-12-07 10:35"), notify=True)
+        subjects = [body.get("subject", "") for _, body in self.email_sent]
+        self.assertTrue(any("[INDIA OUTAGE]" in s for s in subjects), subjects)
+        self.assertTrue(any("[US OUTAGE]" in s for s in subjects), subjects)
+
+        # Post-close EOD summaries sent once per market day even after service restart
+        svc.cron_tick(now_utc=parse_now("2026-12-07 15:40"), notify=True)
+        svc.cron_tick(now_utc=parse_us_now("2026-12-07 16:05"), notify=True)
+        before_restart = len(self.email_sent)
+        svc_restarted = DualMarketService(
+            store=store, india_paths=ind_p, us_paths=us_p,
+            india_provider=_FailAll(), us_provider=_FailAll(),
+            notify_urlopen_fn=self.fake_urlopen,
+        )
+        svc_restarted.cron_tick(now_utc=parse_now("2026-12-07 15:50"), notify=True)
+        svc_restarted.cron_tick(now_utc=parse_us_now("2026-12-07 16:15"), notify=True)
+        self.assertEqual(len(self.email_sent), before_restart)
+        eod_subjects = [body.get("subject", "") for _, body in self.email_sent]
+        self.assertEqual(sum("[EOD SUMMARY]" in s for s in eod_subjects), 1)
+        self.assertEqual(sum("[US EOD SUMMARY]" in s for s in eod_subjects), 1)
+
+        # Startup notice deduplicated per UTC day across restarts
+        st_1 = svc.send_startup_notice(now_utc=parse_now("2026-12-07 10:20"))
+        st_2 = svc_restarted.send_startup_notice(now_utc=parse_now("2026-12-07 11:00"))
+        self.assertEqual(st_1.get("telegram"), "sent")
+        self.assertEqual(st_2.get("status"), "already_sent")
+
+        # 3. DB startup healthcheck gate blocks traffic & redacts DSN secrets on error
+        err_buf = io.StringIO()
+        with mock.patch.dict(os.environ, {"RENDER": "true", "DATABASE_URL": "postgresql://u:SuperSecret99@badhost.invalid/db"}, clear=False):
+            with mock.patch.object(web_main, "build_store_from_env", side_effect=RuntimeError("conn refused")):
+                with mock.patch("sys.stderr", err_buf):
+                    rc = web_main.main([])
+        self.assertEqual(rc, 1)
+        self.assertNotIn("SuperSecret99", err_buf.getvalue())
+        self.assertIn("[REDACTED]", err_buf.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -18,6 +18,7 @@ from pathlib import Path
 
 from trader.india.approval import ApprovalError, execute_decision
 from trader.india.calendar_nse import (
+    NSE_CLOSE,
     current_due_scan_slot,
     ensure_utc,
     is_market_open,
@@ -25,6 +26,7 @@ from trader.india.calendar_nse import (
     ist_date_str,
     ist_iso,
     next_scan_time_ist,
+    to_ist,
     utc_now,
 )
 from trader.india.config import DEFAULT_CONFIG as INDIA_DEFAULT_CONFIG, IndiaPaths, assert_paper_only, load_config
@@ -55,6 +57,7 @@ from trader.us.paper_runner import (
     load_us_portfolio,
     scan_us_once,
     to_eastern,
+    us_close_time_for_date,
     us_portfolio_summary,
 )
 
@@ -315,7 +318,106 @@ class DualMarketService(object):
                         self.store.mark_ticket_notified(t["approval_id"], channel="telegram")
                     if res.get("email") == "sent":
                         self.store.mark_ticket_notified(t["approval_id"], channel="email")
+            if notify and rec.get("status") == "PROVIDER_OUTAGE":
+                today_ist = ist_date_str(now)
+                o_key = "%s|%s" % (today_ist, slot_label or rec.get("scan_id"))
+                if self._claim_notice_key("india", "outage_alerts", o_key):
+                    err_lines = "\n".join("- %s: %s" % (e.get("symbol"), e.get("error")) for e in (rec.get("errors") or []))
+                    broadcast_notice(
+                        "[INDIA OUTAGE] NSE Market Data Provider Unavailable (%s)" % today_ist,
+                        "Scan %s failed for all NSE symbols.\n%s" % (rec.get("scan_id"), err_lines),
+                        self.india_cfg, urlopen_fn=self.notify_urlopen_fn, smtp_cls=self.smtp_cls,
+                    )
             return rec
+
+    def _claim_notice_key(self, market, field, key):
+        """Claim a persistent lifecycle notification key so restarts never duplicate alerts."""
+        with self._lock:
+            state_key = "%s:notice_%s" % (market, field)
+            if self.store is not None:
+                doc = self.store.get_runtime_state(state_key, default={"keys": []}) or {"keys": []}
+                keys = list(doc.get("keys") or [])
+                if key in keys:
+                    return False
+                keys.append(key)
+                if len(keys) > 200:
+                    keys = keys[-200:]
+                self.store.set_runtime_state(state_key, {"keys": keys})
+                return True
+            base_state = self.india_paths.state_dir if market == "india" else self.us_paths.state_dir
+            base_state.mkdir(parents=True, exist_ok=True)
+            nf = base_state / "notices.json"
+            doc = read_json_safe(nf, default={}) or {}
+            keys = list(doc.get(field) or [])
+            if key in keys:
+                return False
+            keys.append(key)
+            if len(keys) > 200:
+                keys = keys[-200:]
+            doc[field] = keys
+            atomic_write_json(nf, doc)
+            return True
+
+    def recover_stale_tickets(self, *, now_utc=None):
+        """Expire stale undecided pending tickets on startup/recovery across India & US."""
+        now = ensure_utc(now_utc) if now_utc is not None else utc_now()
+        expired = []
+        with self._lock:
+            for market in ("india", "us"):
+                cfg = self.us_cfg if market == "us" else self.india_cfg
+                max_age = float(cfg.get("max_candle_age_minutes", 90))
+                if self.store is not None:
+                    tickets = self.store.load_tickets(market, status="PENDING_APPROVAL")
+                    for t in tickets:
+                        cts = t.get("candle_timestamp")
+                        if not cts:
+                            continue
+                        try:
+                            c_utc = ensure_utc(datetime.datetime.fromisoformat(str(cts).replace("Z", "+00:00")))
+                            age_min = (now - c_utc).total_seconds() / 60.0
+                        except ValueError:
+                            continue
+                        if age_min > max_age:
+                            reason = "Recovered expired ticket (candle %.1f min old > %.1f min)" % (age_min, max_age)
+                            if self.store.expire_ticket(t["approval_id"], reason, decided_at_ist=ist_iso(now)):
+                                expired.append(t["approval_id"])
+                else:
+                    sig_path = self.us_paths.signals_path if market == "us" else self.india_paths.signals_path
+                    if sig_path.exists():
+                        s_doc = read_json_safe(sig_path, default={"signals": [], "tickets": [], "emitted_keys": []}) or {}
+                        changed = False
+                        for t in s_doc.get("tickets", []):
+                            if t.get("status") != "PENDING_APPROVAL" or not t.get("candle_timestamp"):
+                                continue
+                            try:
+                                c_utc = ensure_utc(datetime.datetime.fromisoformat(str(t["candle_timestamp"]).replace("Z", "+00:00")))
+                                age_min = (now - c_utc).total_seconds() / 60.0
+                            except ValueError:
+                                continue
+                            if age_min > max_age:
+                                t["status"] = "EXPIRED"
+                                t["decision_note"] = "Recovered expired ticket (candle %.1f min old > %.1f min)" % (age_min, max_age)
+                                expired.append(t["approval_id"])
+                                changed = True
+                        if changed:
+                            atomic_write_json(sig_path, s_doc)
+        return expired
+
+    def send_startup_notice(self, *, now_utc=None):
+        """Send once-per-UTC-day startup notification over configured Telegram & Email."""
+        now = ensure_utc(now_utc) if now_utc is not None else utc_now()
+        today_utc = now.date().isoformat()
+        if not self._claim_notice_key("dual", "startup_dates", today_utc):
+            return {"status": "already_sent"}
+        snap = self.dashboard_snapshot(now_utc=now)
+        ind_s, us_s = snap["india"]["summary"], snap["us"]["summary"]
+        body = "\n".join([
+            "Dual-Market Paper Trader started cleanly (storage=%s)" % snap["storage_backend"],
+            "India NSE: Cash INR %.2f | NetPnL INR %+.2f | Open=%d" % (ind_s["cash"], ind_s["net_realized_pnl"], ind_s["open_positions_count"]),
+            "US Equity: Cash USD %.2f | Realized USD %+.2f | Open=%d" % (us_s["cash"], us_s["realized_pnl"], us_s["open_positions_count"]),
+            "Mode: PAPER / SIMULATED ONLY (Live trading permanently disabled)",
+        ])
+        return broadcast_notice("[STARTUP] Dual-Market Paper Trader Active (%s)" % today_utc, body, self.india_cfg, urlopen_fn=self.notify_urlopen_fn, smtp_cls=self.smtp_cls)
 
     def manual_scan(self, market, *, allow_closed=True, notify=True, now_utc=None):
         now = ensure_utc(now_utc) if now_utc is not None else utc_now()
@@ -360,6 +462,19 @@ class DualMarketService(object):
                                 ai_urlopen_fn=self.ai_urlopen_fn, notify_urlopen_fn=self.notify_urlopen_fn, smtp_cls=self.smtp_cls,
                             )
                 else:
+                    ist_dt = to_ist(now)
+                    today_ist = ist_dt.date().isoformat()
+                    t_ok, _ = is_trading_day(ist_dt.date(), extra_holidays=self.india_cfg.get("extra_holidays"))
+                    if notify and t_ok and ist_dt.time() >= NSE_CLOSE:
+                        if self._claim_notice_key("india", "eod_summary_dates", today_ist):
+                            ind_sum = self.dashboard_snapshot(now_utc=now)["india"]["summary"]
+                            body = "\n".join([
+                                "India NSE Closed (%s)" % today_ist,
+                                "Cash: INR %.2f | Exposure: INR %.2f | Equity: INR %.2f" % (ind_sum["cash"], ind_sum["current_exposure"], ind_sum["total_equity"]),
+                                "Net Realized PnL: INR %+.2f | Charges: INR %.2f | Open Positions: %d" % (ind_sum["net_realized_pnl"], ind_sum["total_charges_inr"], ind_sum["open_positions_count"]),
+                                "Mode: PAPER / SIMULATED ONLY",
+                            ])
+                            broadcast_notice("[EOD SUMMARY] NSE Paper Trading Closed (%s)" % today_ist, body, self.india_cfg, urlopen_fn=self.notify_urlopen_fn, smtp_cls=self.smtp_cls)
                     out["india"] = {"status": "MARKET_CLOSED", "reason": why}
             else:
                 out["india"] = {"status": "PAUSED"}
@@ -377,6 +492,19 @@ class DualMarketService(object):
                             store=self.store, notify_urlopen_fn=self.notify_urlopen_fn, smtp_cls=self.smtp_cls,
                         )
                 else:
+                    et_dt = to_eastern(now)
+                    today_et = et_dt.date().isoformat()
+                    us_t_ok, _ = is_us_trading_day(et_dt.date(), extra_holidays=self.us_cfg.get("extra_holidays"))
+                    if notify and us_t_ok and et_dt.time() >= us_close_time_for_date(et_dt.date()):
+                        if self._claim_notice_key("us", "eod_summary_dates", today_et):
+                            us_sum = self.dashboard_snapshot(now_utc=now)["us"]["summary"]
+                            body = "\n".join([
+                                "US Equities Closed (%s)" % today_et,
+                                "Cash: USD %.2f | Exposure: USD %.2f | Equity: USD %.2f" % (us_sum["cash"], us_sum["current_exposure"], us_sum["total_equity"]),
+                                "Realized PnL: USD %+.2f | Unrealized: USD %+.2f | Open Positions: %d" % (us_sum["realized_pnl"], us_sum["unrealized_pnl"], us_sum["open_positions_count"]),
+                                "Mode: PAPER / SIMULATED ONLY",
+                            ])
+                            broadcast_notice("[US EOD SUMMARY] US Paper Trading Closed (%s)" % today_et, body, self.us_cfg, urlopen_fn=self.notify_urlopen_fn, smtp_cls=self.smtp_cls)
                     out["us"] = {"status": "MARKET_CLOSED", "reason": why_us}
             else:
                 out["us"] = {"status": "PAUSED"}

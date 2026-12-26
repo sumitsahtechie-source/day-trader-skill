@@ -502,10 +502,11 @@ def parse_yahoo_us_hourly(payload, symbol, now_utc, provider_name="yahoo_us", ex
 class YahooUSProvider(object):
     name = "yahoo_us"
 
-    def __init__(self, timeout=15, pause=0.3, backoff=3.0, sleep_fn=None, urlopen_fn=None):
+    def __init__(self, timeout=15, pause=0.3, backoff=3.0, max_retries=2, sleep_fn=None, urlopen_fn=None):
         self.timeout = timeout
         self.pause = pause
         self.backoff = backoff
+        self.max_retries = max(0, int(max_retries))
         self.sleep_fn = sleep_fn or time.sleep
         self.urlopen_fn = urlopen_fn or urllib.request.urlopen
 
@@ -515,8 +516,8 @@ class YahooUSProvider(object):
         yahoo_sym = sym.replace(".", "-")
         path = "/v8/finance/chart/%s?range=1mo&interval=1h" % yahoo_sym
         last_err = "no response"
-        for attempt in (0, 1):
-            saw_429 = False
+        for attempt in range(self.max_retries + 1):
+            saw_transient = False
             for host in YAHOO_HOSTS:
                 req = urllib.request.Request(host + path, headers={"User-Agent": UA, "Accept": "*/*"})
                 try:
@@ -525,14 +526,17 @@ class YahooUSProvider(object):
                     return parse_yahoo_us_hourly(body, sym, now_utc=now, provider_name=self.name, extra_holidays=extra_holidays)
                 except urllib.error.HTTPError as exc:
                     last_err = "HTTP %d" % exc.code
-                    if exc.code == 429:
-                        saw_429 = True
+                    if exc.code == 429 or exc.code >= 500:
+                        saw_transient = True
                     continue
                 except (urllib.error.URLError, OSError) as exc:
                     last_err = str(getattr(exc, "reason", exc))
+                    saw_transient = True
                     continue
-            if attempt == 0 and saw_429:
-                self.sleep_fn(self.backoff)
+            if attempt < self.max_retries and saw_transient:
+                delay = min(float(self.backoff) * (2 ** attempt), 30.0)
+                if delay > 0:
+                    self.sleep_fn(delay)
                 continue
             break
         return {"symbol": sym, "ok": False, "provider": self.name, "error": "Yahoo US unavailable (%s)" % last_err, "candles": []}
@@ -939,6 +943,33 @@ def scan_us_once(
         sig_state["tickets"].extend(new_tickets)
         sig_state["emitted_keys"] = sorted(emitted)
         atomic_write_json(paths.signals_path, sig_state)
+
+    if notify and scan_record["status"] == "PROVIDER_OUTAGE":
+        o_key = "%s|%s" % (today_et, slot_label or scan_record["scan_id"])
+        claimed = False
+        if store is not None:
+            doc = store.get_runtime_state("us:notice_outage_alerts", default={"keys": []}) or {"keys": []}
+            keys = list(doc.get("keys") or [])
+            if o_key not in keys:
+                keys.append(o_key)
+                store.set_runtime_state("us:notice_outage_alerts", {"keys": keys[-200:]})
+                claimed = True
+        else:
+            nf = paths.state_dir / "notices.json"
+            doc = read_json_safe(nf, default={}) or {}
+            keys = list(doc.get("outage_alerts") or [])
+            if o_key not in keys:
+                keys.append(o_key)
+                doc["outage_alerts"] = keys[-200:]
+                atomic_write_json(nf, doc)
+                claimed = True
+        if claimed:
+            err_lines = "\n".join("- %s: %s" % (e.get("symbol"), e.get("error")) for e in errors)
+            broadcast_notice(
+                "[US OUTAGE] US Market Data Provider Unavailable (%s)" % today_et,
+                "Scan %s failed for all US symbols.\n%s" % (scan_record["scan_id"], err_lines),
+                loaded_cfg, urlopen_fn=notify_urlopen_fn, smtp_cls=smtp_cls,
+            )
 
     if notify and new_tickets:
         tg_on, tg_token, tg_chat, _ = telegram_settings(loaded_cfg)

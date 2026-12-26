@@ -249,10 +249,11 @@ class YahooIndiaProvider(MarketDataProvider):
 
     name = "yahoo_nse"
 
-    def __init__(self, timeout=15, pause=0.3, backoff=3.0, sleep_fn=None, urlopen_fn=None):
+    def __init__(self, timeout=15, pause=0.3, backoff=3.0, max_retries=2, sleep_fn=None, urlopen_fn=None):
         self.timeout = timeout
         self.pause = pause
         self.backoff = backoff
+        self.max_retries = max(0, int(max_retries))
         self.sleep_fn = sleep_fn or time.sleep
         self.urlopen_fn = urlopen_fn or urllib.request.urlopen
 
@@ -263,8 +264,8 @@ class YahooIndiaProvider(MarketDataProvider):
 
     def _yahoo_get(self, path):
         last_err = "no response"
-        for attempt in (0, 1):
-            saw_429 = False
+        for attempt in range(self.max_retries + 1):
+            saw_transient = False
             for host in YAHOO_HOSTS:
                 try:
                     return self._http_get(host + path)
@@ -279,19 +280,22 @@ class YahooIndiaProvider(MarketDataProvider):
                             exc.close()
                         except Exception:
                             pass
-                    if exc.code == 429:
-                        saw_429 = True
+                    if exc.code == 429 or exc.code >= 500:
+                        saw_transient = True
                         continue
-                    if exc.code == 403 or exc.code >= 500:
+                    if exc.code == 403:
                         continue
                     if body.strip().startswith("{"):
                         return body
                     raise MarketDataError("Yahoo Finance returned %s for %s" % (last_err, path.split("?")[0]))
                 except (urllib.error.URLError, OSError) as exc:
                     last_err = str(getattr(exc, "reason", exc))
+                    saw_transient = True
                     continue
-            if attempt == 0 and saw_429:
-                self.sleep_fn(self.backoff)
+            if attempt < self.max_retries and saw_transient:
+                delay = min(float(self.backoff) * (2 ** attempt), 30.0)
+                if delay > 0:
+                    self.sleep_fn(delay)
                 continue
             break
         raise MarketDataError("Yahoo Finance unavailable (%s) for %s" % (last_err, path.split("?")[0]))
