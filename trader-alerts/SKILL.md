@@ -20,9 +20,9 @@ argument-hint: "[ticker] [price]"
 
 Price Alerts watches the numbers so the user does not have to stare at a
 chart. An alert is information, never an order: when a stop alert rings,
-nothing is sold by this skill. With a bracket order the stop-loss and the
-take-profit already sit at the broker and do the work; the alerts tell the
-user what happened and when it is time to be flat.
+nothing is sold by this skill. This project does not send bracket orders.
+A stop/target alert means only that a delayed quote reached a level; it does
+not prove a fill or provide broker-side protection.
 
 `${CLAUDE_SKILL_DIR}` below is this skill's folder (where this SKILL.md lives).
 
@@ -77,13 +77,13 @@ close, so "flat by close" at 15:55 rings at 12:55 on those days.
   tries `query1`. It identifies itself as `day-trader-skill/2.0`.
 - `stooq`: `stooq.com/q/l/?s=tsla.us&f=sd2t2ohlcv&h&e=csv`, Stooq's free CSV.
   It answered 404 on 2026-10-13; the parser stays for when it is back.
-- Free quotes are unofficial, delayed and can lag. They are fine for alerts
-  and for checking a size, not for timing an order. The broker's price is the
-  one that fills. Each price in `trader/prices.json` keeps its quote time, and
-  trader-risk only uses one under 15 minutes old.
-- If both are down, read the price from the broker connector (Alpaca
-  `get_stock_snapshot`, IBKR `get_price_snapshot`) and write it into
+- Free quotes are unofficial, delayed and can lag. They are suitable only for
+  informational alerts and rough sizing, not for execution. No broker is
+  connected and no fill is received. Each price in `trader/prices.json` keeps
+  its quote time, and trader-risk only uses one under 15 minutes old.
+- If both are down, the user may enter a quote obtained independently into
   `trader/prices.json` as `{"as_of": "...Z", "prices": {"TSLA": 366.48}}`.
+  The tool does not connect to a broker or verify that manual quote.
 
 ## The NYSE clock
 
@@ -109,11 +109,11 @@ holiday list is unknown.
    scheduled task or `/loop`. Each run fetches only the tickers in today's
    rules and rings each alert once. A check reads the latest delayed quote;
    it is not a live feed, and a price can pass a level between two checks.
-3. Tell the user what rang in one line each. A stop or target alert means the
-   bracket order has probably filled: check `get_open_position` and record the
-   fill with trader-broker. "Flat by close" means close anything still open:
-   trader-broker `flatten`, then trader-risk, then the user's yes. Never act
-   for them.
+3. Tell the user what rang in one line each. A stop or target alert only means the delayed quote reached the alert
+   level; it does not confirm a fill. The user must independently check any
+   real-world position. For a local exercise, trader-broker `flatten` creates
+   a simulated exit ticket which must pass trader-risk and require an explicit
+   yes. Never imply that this closes a real position.
 
 ## Example: the reel
 
@@ -130,8 +130,7 @@ Nothing hit. 3 rule(s) watched today, TSLA $366.48.
 At 3:55 PM:
 
 ```
-ALERT Flat by close: it is 15:55 New York (set for 15:55), the market closes at 16:00. If TSLA is still
-open, close it: trader-broker flatten --symbol TSLA builds the sell ticket, then trader-risk and your yes.
+ALERT Flat by close: it is 15:55 New York (set for 15:55), the market closes at 16:00. If TSLA is still open in the local paper ledger, trader-broker flatten --symbol TSLA builds a simulated sell ticket; trader-risk and an explicit yes are still required. It does not close a real position.
 ```
 
 It rings once. The next morning the plan's three alerts are no longer
@@ -151,10 +150,7 @@ live, and never predicts where a price is going.
 ## Safety
 
 - Education and tooling, not financial advice. A PASS is a rules check, not a recommendation.
-- Paper trading by default (`"paper": true`). Going live is the user's own decision, in their own config.
-- Nothing in this pack places an order except trader-broker, and only when all three hold: trader-risk
-  passed that exact order today, the user typed an explicit yes for that one order in the chat, and the
-  user clicked Allow once on Claude's own card because the order tool is set to "Needs approval"
-  (Customize > Connectors > tool permissions). Never set an order tool to "Always allow".
-- No options, margin, short selling or leverage unless the config allows it and the user confirms.
-- Broker keys live in environment variables or the Claude Desktop config, never in the chat.
+- The order workflow is local paper simulation only. It never connects to a broker or submits real orders.
+- A local simulation requires a fresh PASS for the exact order, an explicit user yes for that one ticket, and `--allow-once`.
+- No API keys or broker credentials are needed. Keep `paper` true and `live_enabled` false.
+- No options, margin, short selling or leverage are enabled in this paper-only build.

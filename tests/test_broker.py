@@ -68,7 +68,7 @@ class ExplicitYes(unittest.TestCase):
 
 
 class TicketShape(unittest.TestCase):
-    def test_tool_input_is_the_alpaca_call(self):
+    def test_order_payload_is_normalized_for_local_simulation(self):
         o = dict(AAPL, why="from a list")
         self.assertEqual(ticket.tool_input(o), AAPL)
         self.assertEqual(ticket.tool_input({"symbol": "KO", "side": "buy", "qty": 3, "type": "limit",
@@ -93,15 +93,6 @@ class TicketShape(unittest.TestCase):
         self.assertEqual(ticket.max_loss(no_plan), (None, 358.32))
 
 
-class DesktopConfig(unittest.TestCase):
-    def test_example_is_paper_with_placeholder_keys(self):
-        with open(os.path.join(ROOT, "trader-broker", "claude_desktop_config.example.json")) as fh:
-            server = json.load(fh)["mcpServers"]["alpaca"]
-        self.assertEqual((server["command"], server["args"]), ("uvx", ["alpaca-mcp-server"]))
-        self.assertEqual(server["env"]["ALPACA_PAPER_TRADE"], "true")
-        for k in ("ALPACA_API_KEY", "ALPACA_SECRET_KEY"):
-            self.assertIn("NEVER_IN_CHAT", server["env"][k])
-
 
 class Flow(unittest.TestCase):
     def setUp(self):
@@ -114,6 +105,9 @@ class Flow(unittest.TestCase):
         self.state = os.path.join(self.d, "state", "broker.json")
         self.pf = os.path.join(self.d, "portfolio.json")
         self.none = os.path.join(self.d, "none")
+        self.paper_cfg = os.path.join(self.d, "paper-us-config.json")
+        self.paper_ledger = os.path.join(self.d, "simulated_orders.json")
+        shutil.copy(os.path.join(ROOT, "trader", "us", "config.example.json"), self.paper_cfg)
 
     def tearDown(self):
         shutil.rmtree(self.d)
@@ -121,6 +115,15 @@ class Flow(unittest.TestCase):
     def args(self, *extra, **kw):
         return list(extra) + ["--orders", self.orders, "--config", self.cfg, "--risk", self.risk,
                               "--state", self.state, "--now", kw.get("now", NOW)]
+
+    def paper_approve(self, reply="yes", now=NOW, market="us"):
+        return self.args(
+            "approve", "--index", "1", "--reply", reply,
+            "--allow-once", "--market", market,
+            "--paper-config", self.paper_cfg,
+            "--paper-ledger", self.paper_ledger,
+            now=now
+        )
 
     def run_risk(self, now=NOW):
         with redirect_stdout(io.StringIO()):
@@ -142,9 +145,10 @@ class Flow(unittest.TestCase):
 
     def test_the_full_two_yes_flow(self):
         self.assertEqual(self.run_risk(), 0)
+
         code, text, _ = run(self.args("show", "--index", "1"))
         self.assertEqual(code, 0)
-        self.assertIn("ORDER 1 of 1, PAPER account, Alpaca", text)
+        self.assertIn("ORDER 1 of 1 | PAPER SIMULATION ONLY", text)
         for part in TSLA_PLAIN.split(" / "):
             self.assertIn("  " + part + "\n", text)
         self.assertIn("READY: trader-risk PASS", text)
@@ -152,81 +156,103 @@ class Flow(unittest.TestCase):
         self.assertIn('"stop_loss_stop_price": "358.32"', text)
         self.assertNotIn('"plan"', text)
         self.assertNotIn('"why"', text)
-        self.assertIn("Allow once", text)
+        self.assertIn("Local simulation payload (not sent to any broker)", text)
+        self.assertIn("local paper simulation", text)
+        self.assertNotIn("place_stock_order", text)
+        self.assertNotIn("Allow once", text)
 
         code, text, _ = run(self.args("approve", "--index", "1", "--reply", "sure"))
         self.assertEqual(code, 1)
         self.assertIn("Not recorded", text)
         self.assertFalse(os.path.exists(self.state))
 
-        code, text, _ = run(self.args("approve", "--index", "1", "--reply", "yes"))
-        self.assertEqual(code, 0)
-        self.assertIn("place_stock_order", text)
-        self.assertEqual(json.loads(text[text.index("{"):text.rindex("}") + 1]), TSLA_CALL)
-        code, _, err = run(self.args("approve", "--index", "1", "--reply", "yes"))
+        code, text, err = run(self.paper_approve())
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("PAPER SIMULATION RECORDED", text)
+        self.assertIn("No broker was contacted", text)
+
+        with open(self.paper_ledger) as fh:
+            ledger = json.load(fh)
+        self.assertEqual(len(ledger["orders"]), 1)
+        simulated = ledger["orders"][0]
+        self.assertEqual(simulated["status"], "SIMULATED")
+        self.assertTrue(simulated["paper"])
+        self.assertEqual((simulated["symbol"], simulated["side"], simulated["qty"]),
+                         ("TSLA", "buy", 8.0))
+
+        state = self.state_doc()
+        self.assertEqual([r["status"] for r in state["orders"]], ["simulated"])
+        self.assertTrue(state["orders"][0]["paper"])
+
+        # A second use of the same approval must not consume another ledger entry.
+        code, _, err = run(self.paper_approve())
         self.assertEqual(code, 1)
-        self.assertIn("APPROVED", err)
+        with open(self.paper_ledger) as fh:
+            self.assertEqual(len(json.load(fh)["orders"]), 1)
 
-        code, text, _ = run(self.args("result", "--index", "1", "--status", "placed", "--broker-id", "abc123",
-                                      "--filled-qty", "8", "--filled-price", "364.20", "--portfolio", self.pf,
-                                      now="2026-10-19 10:16"))
-        self.assertEqual(code, 0)
-        st = self.state_doc()
-        self.assertEqual([r["status"] for r in st["orders"]], ["approved", "placed", "filled"])
-        appr, plc = st["orders"][0], st["orders"][1]
-        self.assertEqual((appr["reply"], appr["kind"], appr["max_loss"], appr["date"]), ("yes", "entry", 46.88, TODAY))
-        self.assertEqual(appr["at"], "2026-10-19T10:15:00-04:00")
-        self.assertEqual((plc["broker_order_id"], plc["max_loss"], plc["kind"]), ("abc123", 46.88, "entry"))
-        with open(self.pf) as fh:
-            pf = json.load(fh)
-        self.assertEqual(pf["cash"], 2086.4)
-        self.assertEqual(pf["positions"][0]["shares"], 8)
+        # A simulated order must never be reported as broker-placed.
+        code, _, err = run(self.args(
+            "result", "--index", "1", "--status", "placed",
+            "--broker-id", "fake-id", "--filled-qty", "8",
+            "--filled-price", "364.20", "--portfolio", self.pf
+        ))
+        self.assertEqual(code, 1)
+        self.assertIn("paper-simulation-only", err)
+        self.assertIn("live order placement are disabled", err)
+        self.assertFalse(os.path.exists(self.pf))
 
-        code, text, _ = run(self.args("show", "--index", "1"))
-        self.assertIn("DONE: placed", text)
         code, text, _ = run(["log", "--state", self.state, "--now", NOW])
-        self.assertIn("1 placed today", text)
-        self.assertIn("max loss $46.88", text)
-
-        # trader-risk now counts it: a second TSLA buy today is a duplicate, and $46.88 is used
-        res = check.check([tsla()], {"budget": 5000}, state=st, now=check.parse_now("2026-10-19 10:30"))
-        self.assertIn("already placed today", " ".join(res["results"][0]["reasons"]))
-        self.assertEqual((res["today"]["entries_placed"], res["today"]["loss_at_risk"]), (1, 46.88))
+        self.assertIn("1 local simulation(s) today", text)
+        self.assertIn("No broker orders were placed", text)
 
     def test_flatten_by_the_close(self):
-        self.run_risk()
-        run(self.args("approve", "--index", "1", "--reply", "yes"))
-        run(self.args("result", "--index", "1", "--status", "placed", "--broker-id", "abc",
-                      "--filled-qty", "8", "--filled-price", "364.20", "--portfolio", self.pf))
+        with open(self.pf, "w") as fh:
+            json.dump({"cash": 5000.0, "positions": [
+                {"ticker": "TSLA", "shares": 8}
+            ]}, fh)
+
+        self.assertEqual(self.run_risk(), 0)
         late = "2026-10-19 15:55"
-        code, text, _ = run(["flatten", "--symbol", "TSLA", "--orders", self.orders, "--portfolio", self.pf,
-                             "--plan", PLAN_PATH, "--config", self.cfg, "--now", late])
+        code, text, _ = run([
+            "flatten", "--symbol", "TSLA", "--orders", self.orders,
+            "--portfolio", self.pf, "--plan", PLAN_PATH,
+            "--config", self.cfg, "--now", late
+        ])
         self.assertEqual(code, 0)
-        self.assertIn("SELL 8 shares of TSLA, market order, good for today (flat by 15:55 New York)", text)
-        self.assertIn("replaced 1 earlier proposal", text)
-        self.assertIn("cancel_order_by_id", text)
+        self.assertIn("SELL 8 shares of TSLA", text)
+
         with open(self.orders) as fh:
             doc = json.load(fh)
-        self.assertEqual(ticket.tool_input(doc["orders"][0]),
-                         {"symbol": "TSLA", "side": "sell", "qty": "8", "type": "market", "time_in_force": "day"})
-        self.assertEqual(self.run_risk(now=late), 0)       # after the 15:30 entry cutoff: an exit still passes
+        self.assertEqual(ticket.tool_input(doc["orders"][0]), {
+            "symbol": "TSLA", "side": "sell", "qty": "8",
+            "type": "market", "time_in_force": "day"
+        })
+
+        self.assertEqual(self.run_risk(now=late), 0)
         with open(self.risk) as fh:
             self.assertEqual(json.load(fh)["results"][0]["kind"], "exit")
+
         code, text, _ = run(self.args("show", now=late))
         self.assertEqual(code, 0)
         self.assertIn("READY", text)
-        self.assertEqual(run(self.args("approve", "--index", "1", "--reply", "yes sell 8 TSLA", now=late))[0], 0)
-        code, _, _ = run(self.args("result", "--index", "1", "--status", "placed", "--filled-qty", "8",
-                                   "--filled-price", "366.10", "--portfolio", self.pf, now="2026-10-19 15:56"))
-        self.assertEqual(code, 0)
+
+        code, text, err = run(self.paper_approve("yes sell 8 TSLA", now=late))
+        self.assertEqual((code, err), (0, ""))
+        self.assertIn("PAPER SIMULATION RECORDED", text)
+
+        with open(self.paper_ledger) as fh:
+            ledger = json.load(fh)
+        self.assertEqual(len(ledger["orders"]), 1)
+        self.assertEqual(
+            (ledger["orders"][0]["symbol"], ledger["orders"][0]["side"],
+             ledger["orders"][0]["qty"], ledger["orders"][0]["status"]),
+            ("TSLA", "sell", 8.0, "SIMULATED")
+        )
+
+        # Simulation is not a fill: the paper portfolio remains unchanged.
         with open(self.pf) as fh:
-            pf = json.load(fh)
-        self.assertEqual((pf["cash"], pf["positions"]), (5015.2, []))
-        self.assertEqual(check.day_trades(self.state_doc(), TODAY), (1, ["2026-10-19 TSLA"]))
-        code, _, err = run(["flatten", "--symbol", "TSLA", "--orders", self.orders, "--portfolio", self.pf,
-                            "--now", late])
-        self.assertEqual(code, 1)
-        self.assertIn("nothing to flatten", err)
+            portfolio = json.load(fh)
+        self.assertEqual(portfolio["positions"][0]["shares"], 8)
 
     def test_flatten_with_the_broker_qty(self):
         code, text, _ = run(["flatten", "--symbol", "tsla", "--qty", "8", "--orders", self.orders,
@@ -251,6 +277,28 @@ class Flow(unittest.TestCase):
         code, text, _ = run(self.args("show", "--index", "1"))
         self.assertIn("not today", text)
 
+    def test_india_approval_is_blocked_until_india_risk_rules_exist(self):
+        self.run_risk()
+        code, _, err = run(self.paper_approve(market="india"))
+        self.assertEqual(code, 1)
+        self.assertIn("validated for US/NYSE sessions only", err)
+        self.assertFalse(os.path.exists(self.paper_ledger))
+
+    def test_non_paper_config_blocks_both_text_and_json_tickets(self):
+        self.run_risk()
+        with open(self.cfg) as fh:
+            cfg = json.load(fh)
+        cfg["paper"] = False
+        with open(self.cfg, "w") as fh:
+            json.dump(cfg, fh)
+        code, text, _ = run(self.args("show", "--index", "1"))
+        self.assertEqual(code, 1)
+        self.assertIn("BLOCKED: local simulation requires paper=true", text)
+        code, payload, _ = run(self.args("show", "--index", "1", "--json"))
+        self.assertEqual(code, 1)
+        self.assertFalse(json.loads(payload)["ready"])
+        self.assertEqual(json.loads(payload)["execution"], "local_simulation_only")
+
     def test_blocked_orders_are_never_ready(self):
         self.assertEqual(self.run_risk(now="2026-10-19 09:40"), 1)
         code, text, _ = run(self.args("show", "--index", "1", now="2026-10-19 09:40"))
@@ -258,17 +306,18 @@ class Flow(unittest.TestCase):
         code, _, _ = run(self.args("approve", "--index", "1", "--reply", "yes", now="2026-10-19 09:40"))
         self.assertEqual(code, 1)
 
-    def test_result_needs_an_approval_and_decline_is_logged(self):
+    def test_broker_result_tracking_is_disabled_and_declines_are_logged(self):
         self.run_risk()
         code, _, err = run(self.args("result", "--index", "1", "--status", "placed"))
         self.assertEqual(code, 1)
-        self.assertIn("no yes recorded", err)
+        self.assertIn("paper-simulation-only", err)
+        self.assertIn("live order placement are disabled", err)
         code, text, _ = run(self.args("decline", "--index", "1", "--reply", "no thanks"))
         self.assertEqual(code, 0)
         code, text, _ = run(self.args("show", "--index", "1"))
         self.assertIn("DONE: declined", text)
 
-    def test_ibkr_tickets_send_the_final_yes_to_ibkr(self):
+    def test_broker_profile_never_enables_real_execution(self):
         with open(self.cfg) as fh:
             c = json.load(fh)
         c["broker"] = "ibkr"
@@ -276,8 +325,10 @@ class Flow(unittest.TestCase):
             json.dump(c, fh)
         self.run_risk()
         code, text, _ = run(self.args("show", "--index", "1"))
-        self.assertIn("Interactive Brokers", text)
-        self.assertIn("after you approve it there", text)
+        self.assertIn("PAPER SIMULATION ONLY", text)
+        self.assertIn("profile: ibkr", text)
+        self.assertIn("not sent to any broker", text)
+        self.assertNotIn("Interactive Brokers", text)
         self.assertNotIn("place_stock_order", text)
 
     def test_fill_sell_relieves_the_oldest_lot(self):

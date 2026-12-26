@@ -119,5 +119,5 @@ so the summary read that 10-Q directly.
 ## Safety
 
 Education and tooling, not financial advice. This skill only reads filings.
-Nothing places an order except `/trader-broker`, after `/trader-risk` passes
-and the user types an explicit yes for that order.
+It cannot submit orders. The pack's broker workflow is a local paper simulator
+only and requires a fresh risk PASS plus an explicit yes for one ticket.

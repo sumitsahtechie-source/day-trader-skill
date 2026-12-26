@@ -2,7 +2,7 @@
 name: trader-risk
 description: >-
   Risk Manager. Checks every trade against your limits and stops anything
-  over them, before it can reach the broker. For a day trade: a stop is
+  over them, before it can be recorded in the local paper simulator. For a day trade: a stop is
   required, the loss at the stop must fit your max loss per trade (measured
   from the higher of the plan's entry and a fresh price), reward:risk must
   meet your minimum, the day's total risk must fit your daily loss limit, no
@@ -11,7 +11,7 @@ description: >-
   tickers, order size, position cap, cash buffer, margin, short sales,
   options and crypto, malformed or bad bracket orders, duplicates and a daily
   order limit. Getting out is never blocked by a day limit. Prints PASS or
-  BLOCK with the reason and records the verdicts so trader-broker only shows
+  BLOCK with the reason and records the verdicts so trader-broker only offers a local simulation for
   an order that passed. Use when the user says "check my order", "is this
   safe", "risk check", "does this break my rules", "can I take this trade",
   "how much have I risked today", or before /trader-broker, always.
@@ -20,10 +20,10 @@ argument-hint: "[path to orders.json]"
 
 # trader-risk
 
-The Risk Manager is the gate between a proposal and the broker. Every order
-written by trader-budget or trader-broker's flatten passes through it. A
-BLOCK is final for that order: it does not go to the user for a yes, and it
-does not go to the broker. Most people who day trade lose money. These limits
+The Risk Manager is the gate between a proposal and the local paper simulator.
+This release validates US/NYSE sessions only. Every order written by
+trader-budget or trader-broker's flatten passes through it. A BLOCK is final
+for that order: it cannot be approved for simulation. Most people who day trade lose money. These limits
 keep each loss and each day's losses small. They do not make a trade win.
 
 `${CLAUDE_SKILL_DIR}` below is this skill's folder (where this SKILL.md lives).
@@ -43,7 +43,7 @@ python3 "${CLAUDE_SKILL_DIR}/check.py" --now "2026-10-19 10:15"  # pin the clock
 | `trader/config.json` | the limits (trader-budget ships `config.example.json`) |
 | `trader/portfolio.json` | cash and holdings; if missing, a fresh account funded with the budget |
 | `trader/prices.json` | a fresh price raises the entry it measures risk from; also values holdings |
-| `trader/state/broker.json` | what was placed today: duplicates, trades per day, daily loss, day trades |
+| `trader/state/broker.json` | what was simulated today: duplicates, trade count, estimated stop-risk, day trades |
 | `trader/state/risk.json` | the verdicts it writes, with a fingerprint of each exact order |
 
 ## Entries and exits
@@ -56,12 +56,12 @@ list, size, duplicates) turns into a warning for an exit, never a BLOCK.
 
 ## The checks
 
-Orders are checked in file order, as if each passed order had filled, so a
-batch that is fine order by order but breaks a limit together is caught.
+Orders are checked in file order, as if each passed order were simulated, so
+a batch that is fine order by order but breaks a limit together is caught.
 
 | check | blocks when |
 | --- | --- |
-| format | no symbol, side not buy or sell, both or neither of qty and notional, a notional order that is not market + day (Alpaca's rule), a limit order with no limit price; a bracket that is not whole shares, not `day` or `gtc`, or misses its stop-loss or take-profit |
+| format | no symbol, side not buy or sell, both or neither of qty and notional, a notional order that is not market + day (the simulator's Alpaca-shaped format rule), a limit order with no limit price; a bracket that is not whole shares, not `day` or `gtc`, or misses its stop-loss or take-profit |
 | asset | an option symbol while `allow_options` is false; crypto or anything that is not a US stock or ETF ticker |
 | short | a sell of more than you hold (`allow_short` false) |
 | blocked | (entries) the ticker is on the `blocked` list |
@@ -72,11 +72,11 @@ batch that is fine order by order but breaks a limit together is caught.
 | loss | (entries) qty x (entry minus stop) over `max_loss_per_trade_usd` |
 | reward:risk | (entries) (target minus entry) / (entry minus stop) under `min_reward_risk` |
 | daily loss | (entries) the max losses at the stops of today's entries, plus this one, over `max_daily_loss_usd` |
-| trades | (entries) `max_trades_per_day` entries already placed today |
+| trades | (entries) `max_trades_per_day` entries already placed or simulated today |
 | window | (entries) before `no_entries_before` or after `no_entries_after`, or the market is closed |
 | pdt | (entries, only with `pdt_guard` true) 3 day trades already in the last 5 business days |
-| duplicate | (entries) the same symbol and side twice in one batch, or already placed today |
-| daily limit | (entries) `max_orders_per_day` orders already placed today |
+| duplicate | (entries) the same symbol and side twice in one batch, or already placed/simulated today |
+| daily limit | (entries) `max_orders_per_day` orders already placed or simulated today |
 
 How the numbers work:
 
@@ -85,22 +85,22 @@ How the numbers work:
   `trader/prices.json` (under 15 minutes old). A plan written at 10:15 cannot
   understate the risk at 10:55 after the price ran up. An older price is not
   used, and it says so.
-- **Daily loss** counts the full max loss of every entry placed today, win or
-  lose, as trader-broker logged it. Three full-size trades use up a $150 day.
+- **Daily planned risk** counts the full max loss at the stop for every entry
+  placed or simulated today, win or lose. It is not realized P&L. Three
+  full-size simulated trades can use up a $150 daily risk budget.
 - **The window** is New York time, worked out in the tool (daylight saving
   included), never from the computer's clock zone. Weekends and NYSE holidays
   are closed. On a 1:00 p.m. early close the window ends 3 hours earlier too.
   Set both `no_entries_*` to null to switch the window off.
 - **pdt_guard** (off by default) counts a day trade as a symbol bought and
-  sold on the same day in the log, plus any entry placed today (it is meant
-  to be flat by the close). FINRA removed the $25,000 pattern-day-trader
+  sold on the same day in the log, plus any entry placed or simulated today
+  (it is meant to be flat by the close). FINRA removed the $25,000 pattern-day-trader
   minimum (Regulatory Notice 26-10, effective June 4, 2026; firms may phase
   in until October 20, 2027), so some brokers still apply the old rule: turn
   `pdt_guard` on if yours does.
 
 Warnings do not block, but say them to the user: a LIVE account, a number
-sent as a number instead of a string, a stop that lives only in the plan and
-not at the broker, a price too old to use, an early close today.
+sent as a number instead of a string, a stop that exists only as a plan/alert and is not an actual protective order, a price too old to use, an early close today.
 
 ## Steps
 
@@ -150,9 +150,9 @@ it is after the 3:30 entry cutoff: it is an exit.
 ## Rules
 
 - A PASS only means the order is allowed to be shown to the user. It is not a yes.
-- Every number comes from the config, the order, the portfolio, the prices or the broker log.
-- Free Yahoo prices are unofficial and can lag; the broker's price is the one that fills, and a
-  stop can fill worse than its price in a fast market.
+- Every number comes from the config, order, local paper portfolio, prices or local simulation log.
+- Free Yahoo prices are unofficial and can lag. This simulator does not send
+  orders or receive broker fills; actual execution prices and slippage are not modeled.
 
 ## What it never does
 
@@ -163,10 +163,7 @@ treats a PASS as the user's yes.
 ## Safety
 
 - Education and tooling, not financial advice. A PASS is a rules check, not a recommendation.
-- Paper trading by default (`"paper": true`). Going live is the user's own decision, in their own config.
-- Nothing in this pack places an order except trader-broker, and only when all three hold: trader-risk
-  passed that exact order today, the user typed an explicit yes for that one order in the chat, and the
-  user clicked Allow once on Claude's own card because the order tool is set to "Needs approval"
-  (Customize > Connectors > tool permissions). Never set an order tool to "Always allow".
-- No options, margin, short selling or leverage unless the config allows it and the user confirms.
-- Broker keys live in environment variables or the Claude Desktop config, never in the chat.
+- The order workflow is local paper simulation only. It never connects to a broker or submits real orders.
+- A local simulation requires a fresh PASS for the exact order, an explicit user yes for that one ticket, and `--allow-once`.
+- No API keys or broker credentials are needed. Keep `paper` true and `live_enabled` false.
+- No options, margin, short selling or leverage are enabled in this paper-only build.

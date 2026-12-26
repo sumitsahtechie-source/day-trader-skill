@@ -1,0 +1,21 @@
+services:
+  india-paper-trader:
+    build:
+      context: ../..
+      dockerfile: trader/india/Dockerfile
+    container_name: india-nse-paper-trader
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      - INDIA_DATA_DIR=/data/india
+      - TZ=Asia/Kolkata
+    volumes:
+      - ./cloud_data:/data/india
+    mem_limit: 512m
+    cpus: "0.75"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"

@@ -3,7 +3,7 @@
 
 Reads the proposed orders (trader/orders.json) and checks every one against
 your rules (trader/config.json), your account (trader/portfolio.json),
-prices (trader/prices.json) and what was placed today (trader/state/broker.json).
+prices (trader/prices.json) and what was placed or locally simulated today (trader/state/broker.json).
 Each order gets PASS or BLOCK with the reasons. Orders are checked in file
 order as if each PASS had filled, so buys that are fine one by one but break
 a limit together are caught.
@@ -35,8 +35,8 @@ What blocks an entry (on top):
   position      the stock would be over max_position_pct of the account
   cash          the buy would dip into your cash buffer, or need margin
   duplicate     the same symbol and side twice in this batch, or already
-                placed today (trader/state/broker.json)
-  daily limit   max_orders_per_day orders placed today
+                placed or simulated today (trader/state/broker.json)
+  daily limit   max_orders_per_day orders placed or simulated today
   stop          no stop while "require_stop": true (a bracket stop_loss_stop_price
                 or the order's plan stop); a stop on the wrong side of the entry
   loss          qty x (entry - stop) over max_loss_per_trade_usd. The entry is
@@ -46,7 +46,7 @@ What blocks an entry (on top):
   reward:risk   (target - entry) / (entry - stop) under min_reward_risk
   daily loss    the max losses at the stops of today's entries plus this one
                 over max_daily_loss_usd (win or lose, each counts in full)
-  trades        max_trades_per_day entries already placed today
+  trades        max_trades_per_day entries already placed or simulated today
   window        before no_entries_before or after no_entries_after (New York
                 time), or the market is closed (weekend, NYSE holiday, outside
                 9:30 to the close; on a 1:00 p.m. early close the window ends
@@ -72,7 +72,7 @@ DEFAULTS = {
     "min_order_usd": 5, "max_loss_per_trade_usd": 50, "max_daily_loss_usd": 150, "max_trades_per_day": 3,
     "max_orders_per_day": 10, "min_reward_risk": 1.0, "require_stop": True,
     "no_entries_before": "09:45", "no_entries_after": "15:30", "flat_by": "15:55",
-    "paper": True, "blocked": [], "allow_options": False, "allow_margin": False, "allow_short": False,
+    "market": "us", "paper": True, "blocked": [], "allow_options": False, "allow_margin": False, "allow_short": False,
     "pdt_guard": False,
 }
 ALPACA_FIELDS = ("symbol", "side", "qty", "notional", "type", "time_in_force", "limit_price",
@@ -339,29 +339,30 @@ def rec_is_entry(rec):
 
 
 def placed_today(state, today):
-    """Orders recorded as placed today by trader-broker."""
+    """Orders placed or locally simulated today by trader-broker."""
     out = []
     for rec in (state or {}).get("orders", []):
-        if rec.get("status") == "placed" and rec_day(rec) == today:
+        if rec.get("status") in ("placed", "simulated") and rec_day(rec) == today:
             out.append(rec)
     return out
 
 
 def day_trades(state, today):
     """Day trades in the last 5 business days: a (day, symbol) with both a buy
-    and a sell placed or filled that day. An entry placed today counts too: it
-    is meant to be flat by the close. Returns (count, sorted list of "day SYM")."""
+    and a sell placed, simulated, or filled that day. An entry placed or
+    simulated today counts too: it is meant to be flat by the close. Returns
+    (count, sorted list of "day SYM")."""
     days = set(business_days(datetime.date.fromisoformat(today)))
     sides = {}
     for rec in (state or {}).get("orders", []):
-        if rec.get("status") not in ("placed", "filled"):
+        if rec.get("status") not in ("placed", "simulated", "filled"):
             continue
         d = rec_day(rec)
         if d not in days:
             continue
         key = (d, str(rec.get("symbol", "")).upper())
         sides.setdefault(key, set()).add(str(rec.get("side", "")).lower())
-        if d == today and rec.get("status") == "placed" and rec_is_entry(rec):
+        if d == today and rec.get("status") in ("placed", "simulated") and rec_is_entry(rec):
             sides[key].add("pending")
     hits = sorted("%s %s" % k for k, s in sides.items()
                   if ("buy" in s and "sell" in s) or (k[0] == today and "pending" in s))
@@ -377,6 +378,8 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
     price_times  {SYM: naive UTC time of that price}; None = every price counts as fresh"""
     c = dict(DEFAULTS)
     c.update(cfg or {})
+    if str(c.get("market", "us")).strip().lower() != "us":
+        raise RiskError("this risk engine is validated for US/NYSE sessions only; Indian-market orders are blocked")
     prices = {str(k).upper(): float(v) for k, v in (prices or {}).items() if _f(v)}
     now_utc = now or parse_now(None)
     now_et = to_eastern(now_utc)
@@ -442,7 +445,7 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
                 if v is None or v <= 0:
                     reasons.append("format: %s must be a positive number, got %r" % (k, o.get(k)))
                 elif not isinstance(o.get(k), str):
-                    warns.append("send %s as a string (\"%s\"), the way place_stock_order types it"
+                    warns.append("send %s as a string (\"%s\"), the string format expected by the local simulator"
                                  % (k, o.get(k)))
         if typ not in TYPES:
             reasons.append("format: unknown order type %r" % typ)
@@ -621,8 +624,13 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
                                                        money(daily)))
             cap_t = int(c.get("max_trades_per_day") or 0)
             if cap_t and len(entries_today) + batch_entries >= cap_t:
-                later.append("trades: %d entries placed today plus %d passed earlier in this batch, your limit "
-                             "is %d a day" % (len(entries_today), batch_entries, cap_t))
+                if batch_entries:
+                    later.append("trades: %d entries placed today plus %d passed earlier in this batch "
+                                 "(local simulations in history are included), your limit is %d a day"
+                                 % (len(entries_today), batch_entries, cap_t))
+                else:
+                    later.append("trades: %d entries placed/simulated today, your limit is %d a day"
+                                 % (len(entries_today), cap_t))
             later.extend(win_reasons)
             if c.get("pdt_guard") and pdt_n >= 3:
                 later.append("pdt: %d day trades in the last 5 business days (%s); a 4th trips the "
@@ -647,11 +655,11 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
         if key in seen:
             later.append("duplicate: a second %s %s in this batch" % (side, sym))
         if key in placed_keys:
-            later.append("duplicate: a %s %s was already placed today" % (side, sym))
+            later.append("duplicate: a %s %s was already placed today or simulated locally" % (side, sym))
         passed_so_far = sum(1 for r in results if r["verdict"] == "PASS")
         cap_n = int(c.get("max_orders_per_day") or 0)
         if cap_n and count_today + passed_so_far >= cap_n:
-            later.append("daily limit: %d placed today plus %d passed earlier in this batch, "
+            later.append("daily limit: %d placed/simulated today plus %d passed earlier in this batch, "
                          "your limit is %d a day" % (count_today, passed_so_far, cap_n))
         seen.add(key)
 
@@ -772,7 +780,7 @@ def main(argv=None):
     ap.add_argument("--portfolio", default="trader/portfolio.json",
                     help="your account; if missing, a fresh account funded with the budget")
     ap.add_argument("--prices", default="trader/prices.json")
-    ap.add_argument("--state", default="trader/state/broker.json", help="what trader-broker placed today")
+    ap.add_argument("--state", default="trader/state/broker.json", help="what trader-broker placed or simulated today")
     ap.add_argument("--now", help="pretend it is this New York time, e.g. \"2026-10-19 10:15\"")
     ap.add_argument("--today", help="YYYY-MM-DD (default: today in New York)")
     ap.add_argument("--out", default="trader/state/risk.json", help="where the verdicts are recorded")

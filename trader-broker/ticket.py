@@ -1,36 +1,20 @@
 #!/usr/bin/env python3
-"""Order tickets and the decision log for trader-broker. Standard library only.
+"""Local paper-simulation tickets and an append-only decision log.
 
-This tool never talks to a broker and never places anything. It does its
-work around the one moment that matters, your yes:
+This module does not connect to Alpaca, Zerodha, Interactive Brokers, or any
+other broker. It cannot submit, cancel, or modify a real order. A passing risk
+check, an explicit user yes, and --allow-once are required before one simulated
+order is recorded in a local ledger. The simulator does not infer real fills.
 
-  show      renders each proposed order as a plain-English ticket plus the
-            exact JSON Claude will send to Alpaca's place_stock_order tool.
-            A bracket order shows its stop-loss, take-profit and the max loss
-            at the stop. An order is READY only if trader-risk passed THIS
-            exact order today (matched by fingerprint) and nobody has decided
-            on it yet.
-  approve   records your explicit yes for ONE order, with your reply word for
-            word. It refuses "yes to all", "sure", "ok", a yes that names a
-            different stock or amount, and any order that is not READY.
-  decline   records a no.
-  result    records what happened after the Allow once / Deny card:
-            placed (with the broker's order id), denied, or failed.
-  fill      records a fill in trader/portfolio.json (cash and shares).
-  flatten   builds a sell ticket that closes a symbol's open position by
-            flat_by. It still goes through trader-risk and your yes.
-  log       prints today's decisions.
-
-    python3 ticket.py show                    # every order, READY or not
-    python3 ticket.py show --index 1 --json   # one ticket as JSON
-    python3 ticket.py approve --index 1 --reply "yes"
-    python3 ticket.py result --index 1 --status placed --broker-id 61e6...
-    python3 ticket.py fill --symbol TSLA --side buy --qty 8 --price 364.20
-    python3 ticket.py flatten --symbol TSLA --qty 8
+    python3 ticket.py show
+    python3 ticket.py approve --index 1 --reply "yes" --market us --allow-once
+    python3 ticket.py fill --symbol TSLA --side buy --qty 1 --price 100
+    python3 ticket.py flatten --symbol TSLA
     python3 ticket.py log
 
-Everything is written to trader/state/broker.json (append only). Dates are
-New York dates; --now "2026-10-19 10:15" pins the clock.
+Decision records live in trader/state/broker.json. Simulated orders live in
+trader/us/simulated_orders.json or trader/india/simulated_orders.json.
+Dates are New York dates; --now "2026-10-19 10:15" pins the clock.
 """
 
 import argparse
@@ -166,9 +150,9 @@ def _f(x):
 
 
 def tool_input(order):
-    """The exact arguments for place_stock_order: Alpaca's parameter names,
-    numbers as strings (its signature types qty, notional and prices as str).
-    "why" and "plan" are ours and are never sent."""
+    """A broker-shaped simulator payload using familiar Alpaca-style field names.
+    Values are normalized for local storage only; nothing is sent to a service.
+    "why" and "plan" are local notes and are never transmitted."""
     out = {}
     for k in ALPACA_FIELDS:
         if k in order and order[k] is not None:
@@ -334,8 +318,6 @@ def status_of(order, risk, state, today):
     rec = latest(state, fp, today)
     if rec:
         st = rec.get("status")
-        if st == "approved":
-            return False, "APPROVED by you at %s, waiting for the place_stock_order call" % rec.get("at"), rv
         return False, "DONE: %s at %s" % (st, rec.get("at")), rv
     return True, "READY: trader-risk PASS, waiting for your yes", rv
 
@@ -351,41 +333,39 @@ def kind_of(order, rv):
 
 def render(order, idx, total, cfg, risk, state, today):
     ready, label, rv = status_of(order, risk, state, today)
-    broker = str(cfg.get("broker", "alpaca")).lower()
-    paper = cfg.get("paper", True)
-    acct = "PAPER account" if paper else "LIVE ACCOUNT, REAL MONEY"
-    lines = ["ORDER %d of %d, %s, %s" % (idx, total, acct, "Interactive Brokers" if broker == "ibkr" else "Alpaca")]
+    if cfg.get("paper", True) is not True or cfg.get("live_enabled", False) is not False:
+        ready = False
+        label = "BLOCKED: local simulation requires paper=true and live_enabled=false"
+    profile = str(cfg.get("broker", "manual")).lower()
+    lines = ["ORDER %d of %d | PAPER SIMULATION ONLY | profile: %s" % (idx, total, profile)]
     for part in plain_parts(order):
         lines.append("  " + part)
     if order.get("why"):
         lines.append("  why: " + order["why"])
     lines.append("  " + label)
-    for w in (rv or {}).get("warnings", []):
-        lines.append("  note: " + w)
-    if broker == "ibkr":
-        lines.append("  Claude drafts this with the Interactive Brokers connector. IBKR sends it to your")
-        lines.append("  IBKR account, and it only goes to the market after you approve it there.")
-    else:
-        lines.append("  Claude will call place_stock_order with exactly:")
-        for l in json.dumps(tool_input(order), indent=2).splitlines():
-            lines.append("    " + l)
-        if is_bracket(order):
-            lines.append("  Alpaca places the entry, then the stop-loss and the take-profit as two orders")
-            lines.append("  that cancel each other: when one fills, the other is canceled.")
+    for warning in (rv or {}).get("warnings", []):
+        lines.append("  note: " + warning)
+    lines.append("  Local simulation payload (not sent to any broker):")
+    for line in json.dumps(tool_input(order), indent=2).splitlines():
+        lines.append("    " + line)
     if ready:
-        lines.append("  Reply \"yes\" to place this one order, or \"no\" to skip it.")
-        if broker != "ibkr":
-            lines.append("  Claude's own card then asks again: Allow once places it, Deny stops it.")
+        lines.append("  Reply \"yes\" to record this one local paper simulation, or \"no\" to skip it.")
+        lines.append("  The simulator does not model fills, fees, slippage, or real market execution.")
+    else:
+        lines.append("  No simulation can be recorded until the exact order passes trader-risk today.")
     return "\n".join(lines), ready
 
 
 def ticket_json(order, idx, cfg, risk, state, today):
     ready, label, rv = status_of(order, risk, state, today)
+    if cfg.get("paper", True) is not True or cfg.get("live_enabled", False) is not False:
+        ready = False
+        label = "BLOCKED: local simulation requires paper=true and live_enabled=false"
     loss, stop = max_loss(order)
     return {"index": idx, "ready": ready, "status": label, "plain": plain(order),
-            "fingerprint": fingerprint(order), "paper": bool(cfg.get("paper", True)),
-            "broker": cfg.get("broker", "alpaca"), "tool": "place_stock_order",
-            "tool_input": tool_input(order), "why": order.get("why", ""),
+            "fingerprint": fingerprint(order), "paper": True,
+            "execution": "local_simulation_only", "profile": cfg.get("broker", "manual"),
+            "simulation_input": tool_input(order), "why": order.get("why", ""),
             "bracket": is_bracket(order), "max_loss": loss, "stop": stop}
 
 
@@ -492,39 +472,75 @@ def cmd_show(a):
         blocks.append(text)
         any_ready = any_ready or ready
     print("\n\n".join(blocks))
-    print("\nOne order at a time: a yes covers one ticket, never the batch. Education and tooling, "
-          "not financial advice.")
+    print("\nOne order at a time: a yes covers one local simulation, never the batch."
+          " No broker is contacted. Education and tooling, not financial advice.")
     return 0 if any_ready else 1
 
 
 def cmd_approve(a):
+    import hashlib
+    from trader.common.paper_engine import execute, PaperExecutionError
+
     orders, cfg, risk, state, today, now = _load(a)
     order = _pick(orders, a.index)
     ready, label, rv = status_of(order, risk, state, today)
     if not ready:
         raise TicketError("order %d is not ready: %s" % (a.index, label))
+
     ok, why = parse_yes(a.reply, order, [o.get("symbol", "") for o in orders])
     if not ok:
-        print("Not recorded: %s. Ask the user again with the ticket for order %d." % (why, a.index))
+        print("Not recorded: %s" % why)
         return 1
+
+    if not a.allow_once:
+        raise TicketError("Paper execution requires --allow-once")
+
+    market = a.market
+    if market not in ("us", "india"):
+        raise TicketError("Select --market us or --market india")
+    if market != "us":
+        raise TicketError("India simulation is disabled: trader-risk is validated for US/NYSE sessions only")
+
+    default_config = "trader/us/config.json" if market == "us" else "trader/india/config.json"
+    default_ledger = "trader/us/simulated_orders.json" if market == "us" else "trader/india/simulated_orders.json"
+    config_path = a.paper_config or default_config
+    ledger_path = a.paper_ledger or default_ledger
+
+    approval_id = hashlib.sha256(
+        (today + ":" + fingerprint(order) + ":" + str(a.index) + ":" + market).encode()
+    ).hexdigest()
+
+    paper_order = dict(order)
+    paper_order["approval_id"] = approval_id
+
+    try:
+        simulated = execute(
+            config_path, ledger_path, paper_order,
+            risk_passed_today=(rv is not None and rv.get("verdict") == "PASS"),
+            explicit_yes=True,
+            allow_once=True
+        )
+    except PaperExecutionError as exc:
+        raise TicketError("Paper execution rejected: %s" % exc)
+
     loss, stop = max_loss(order)
-    rec = {"at": ny_iso(now), "date": today, "index": a.index, "fingerprint": fingerprint(order),
-           "symbol": str(order.get("symbol", "")).upper(), "side": order.get("side"),
-           "qty": order.get("qty"), "kind": kind_of(order, rv), "max_loss": loss, "stop": stop,
-           "plain": plain(order), "status": "approved", "reply": a.reply,
-           "paper": bool(cfg.get("paper", True)), "broker": cfg.get("broker", "alpaca")}
+    rec = {
+        "at": ny_iso(now), "date": today, "index": a.index,
+        "fingerprint": fingerprint(order), "approval_id": approval_id,
+        "symbol": str(order.get("symbol", "")).upper(),
+        "side": order.get("side"), "qty": order.get("qty"),
+        "kind": kind_of(order, rv), "max_loss": loss, "stop": stop,
+        "plain": plain(order), "status": "simulated",
+        "paper": True, "market": market, "ledger": ledger_path
+    }
     state.setdefault("orders", []).append(rec)
     write_json(a.state, state)
-    print("Recorded your yes for order %d: %s." % (a.index, plain(order)))
-    if str(cfg.get("broker", "alpaca")).lower() == "ibkr":
-        print("Now draft it with the Interactive Brokers connector; approve it in your IBKR account.")
-    else:
-        print("Now call place_stock_order with exactly:")
-        print(json.dumps(tool_input(order), indent=2))
-        print("Claude's card shows Allow once / Deny. Then: ticket.py result --index %d --status "
-              "placed|denied|failed" % a.index)
-    return 0
 
+    print("PAPER SIMULATION RECORDED: %s" % plain(order))
+    print("Market: %s | Status: %s" % (market.upper(), simulated["status"]))
+    print("Ledger: %s" % ledger_path)
+    print("No broker was contacted. No real order was placed.")
+    return 0
 
 def cmd_decline(a):
     orders, cfg, risk, state, today, now = _load(a)
@@ -539,34 +555,10 @@ def cmd_decline(a):
 
 
 def cmd_result(a):
-    orders, cfg, risk, state, today, now = _load(a)
-    order = _pick(orders, a.index)
-    fp = fingerprint(order)
-    rec = latest(state, fp, today)
-    if not rec or rec.get("status") != "approved":
-        raise TicketError("order %d has no yes recorded today; a result can only follow an approval" % a.index)
-    new = {"at": ny_iso(now), "date": today, "index": a.index, "fingerprint": fp, "symbol": rec["symbol"],
-           "side": rec["side"], "plain": rec["plain"], "status": a.status}
-    for k in ("qty", "kind", "max_loss", "stop"):
-        if rec.get(k) is not None:
-            new[k] = rec[k]
-    if a.broker_id:
-        new["broker_order_id"] = a.broker_id
-    if a.note:
-        new["note"] = a.note
-    state["orders"].append(new)
-    write_json(a.state, state)
-    print("Recorded order %d as %s." % (a.index, a.status))
-    if a.status == "placed" and a.filled_qty and a.filled_price:
-        apply_fill(a.portfolio, cfg, rec["symbol"], rec["side"], a.filled_qty, a.filled_price, today)
-        log_fill(a.state, now, today, rec["symbol"], rec["side"], a.filled_qty, a.filled_price)
-        print("Added the fill to %s." % a.portfolio)
-    elif a.status == "placed":
-        print("When it fills, record it: ticket.py fill --symbol %s --side %s --qty Q --price P"
-              % (rec["symbol"], rec["side"]))
-        if rec.get("kind") == "entry" and is_bracket(order):
-            print("When the stop-loss or the take-profit fills later, record that sell the same way.")
-    return 0
+    raise TicketError(
+        "This build is paper-simulation-only. Broker result tracking and live order placement are disabled; "
+        "a local paper simulation is not a broker order."
+    )
 
 
 def cmd_fill(a):
@@ -577,7 +569,7 @@ def cmd_fill(a):
         raise TicketError("--date wants a date like 2026-10-19")
     pf = apply_fill(a.portfolio, cfg, a.symbol, a.side, a.qty, a.price, date)
     log_fill(a.state, now, date, a.symbol, a.side, a.qty, a.price)
-    print("Recorded %s %s %s at %s on %s in %s. Cash now %s." % (a.side, a.qty, a.symbol.upper(),
+    print("Recorded manual PAPER fill: %s %s %s at %s on %s in %s. Cash now %s." % (a.side, a.qty, a.symbol.upper(),
                                                                 _money(a.price), date, a.portfolio,
                                                                 _money(pf["cash"])))
     return 0
@@ -587,7 +579,7 @@ def cmd_flatten(a):
     cfg = read_json(a.config, "config", required=False) or {}
     sym = a.symbol.strip().upper()
     now, today = _clock(a)
-    source = "the broker, get_open_position"
+    source = "the local paper portfolio"
     if a.qty is not None:
         qty = _f(a.qty)
         if qty is None or qty <= 0:
@@ -598,8 +590,8 @@ def cmd_flatten(a):
                   if str(p.get("ticker") or p.get("symbol") or "").upper() == sym)
         source = a.portfolio
         if qty <= 1e-9:
-            raise TicketError("nothing to flatten: no %s shares in %s. Check the broker (get_open_position "
-                              "%s) and pass --qty if you do hold some" % (sym, a.portfolio, sym))
+            raise TicketError("nothing to flatten: no %s shares in the local paper portfolio %s" %
+                              (sym, a.portfolio))
     plan = read_json(a.plan, "plan", required=False) or {}
     flat_by = (plan.get("flat_by") if str(plan.get("symbol", "")).upper() == sym else None) \
         or cfg.get("flat_by") or "15:55"
@@ -610,21 +602,18 @@ def cmd_flatten(a):
     replaced = len(old.get("orders", [])) if isinstance(old, dict) else 0
     doc = {"created_by": "trader-broker", "created_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "status": "proposed",
            "paper": bool(cfg.get("paper", True)),
-           "note": "Flatten ticket. Nothing is placed until trader-risk passes it and you say yes in the chat.",
+           "note": "Local paper exit proposal only. No broker is contacted and nothing is placed.",
            "source": "ticket.py flatten %s on %s" % (sym, today), "orders": [order]}
     write_json(a.orders, doc)
     print("Flatten %s: %s (flat by %s New York)." % (sym, plain(order), flat_by))
     print("Wrote it to %s%s." % (a.orders, (" (it replaced %d earlier proposal%s)"
                                              % (replaced, "" if replaced == 1 else "s")) if replaced else ""))
     if a.qty is None:
-        print("The qty comes from %s. Check it against get_open_position %s before you say yes." % (source, sym))
-    print("Next:")
-    print("  1. trader-risk: check.py. A sell that only closes what you hold is never blocked by the daily")
-    print("     limits or the entry window.")
-    print("  2. ticket.py show, then the user's yes for this one order.")
-    print("  3. If the bracket's stop-loss and take-profit are still open, Alpaca holds these shares for them")
-    print("     and rejects a new sell. Cancel them first: get_orders (status open, nested true), then")
-    print("     cancel_order_by_id for each open leg (Needs approval). Then place_stock_order with the ticket.")
+        print("The quantity comes from the local paper portfolio: %s." % source)
+    else:
+        print("The quantity was supplied manually; verify it against your paper position before proceeding.")
+    print("Next: run trader-risk, then ticket.py show and approve one local simulation.")
+    print("No broker order is submitted, no bracket leg is managed, and no position is actually closed.")
     return 0
 
 
@@ -641,13 +630,14 @@ def cmd_log(a):
         loss = (" max loss %s" % _money(r["max_loss"])) if r.get("max_loss") is not None and r["status"] == "placed" else ""
         idx = ("#%s" % r["index"]) if r.get("index") is not None else "  "
         print("%s  %s %-9s %s%s%s%s" % (r.get("at"), idx, r.get("status"), r.get("plain"), reply, loss, extra))
-    placed = sum(1 for r in rows if r.get("status") == "placed")
-    print("%d placed%s." % (placed, "" if a.all else " today"))
+    simulated = sum(1 for r in rows if r.get("status") == "simulated")
+    print("%d local simulation(s)%s. No broker orders were placed." %
+          (simulated, "" if a.all else " today"))
     return 0
 
 
 def main(argv=None):
-    ap = argparse.ArgumentParser(description="Order tickets and your yes (trader-broker). Never places orders.")
+    ap = argparse.ArgumentParser(description="Local paper-simulation tickets. Never connects to a broker.")
     sub = ap.add_subparsers(dest="cmd")
 
     def clock(p):
@@ -665,15 +655,19 @@ def main(argv=None):
     common(p)
     p.add_argument("--index", type=int)
     p.add_argument("--json", action="store_true")
-    p = sub.add_parser("approve", help="record the user's explicit yes for one order")
+    p = sub.add_parser("approve", help="record one explicit yes and one local paper simulation")
     common(p)
     p.add_argument("--index", type=int, required=True)
     p.add_argument("--reply", required=True, help="the user's reply, word for word")
+    p.add_argument("--market", choices=["us", "india"], required=False)
+    p.add_argument("--allow-once", action="store_true", help="authorize one paper simulation only")
+    p.add_argument("--paper-config", help="paper config path (defaults to selected market config)")
+    p.add_argument("--paper-ledger", help="paper ledger path (defaults to selected market ledger)")
     p = sub.add_parser("decline", help="record a no")
     common(p)
     p.add_argument("--index", type=int, required=True)
     p.add_argument("--reply")
-    p = sub.add_parser("result", help="record what happened after the Allow once / Deny card")
+    p = sub.add_parser("result", help="disabled: this build does not connect to a broker")
     common(p)
     p.add_argument("--index", type=int, required=True)
     p.add_argument("--status", required=True, choices=["placed", "denied", "failed"])
@@ -682,7 +676,7 @@ def main(argv=None):
     p.add_argument("--filled-qty")
     p.add_argument("--filled-price")
     p.add_argument("--portfolio", default="trader/portfolio.json")
-    p = sub.add_parser("fill", help="record a fill in trader/portfolio.json")
+    p = sub.add_parser("fill", help="record a manually observed paper fill in the local portfolio")
     p.add_argument("--symbol", required=True)
     p.add_argument("--side", required=True, choices=["buy", "sell"])
     p.add_argument("--qty", required=True)
@@ -692,9 +686,9 @@ def main(argv=None):
     p.add_argument("--portfolio", default="trader/portfolio.json")
     p.add_argument("--config", default="trader/config.json")
     p.add_argument("--state", default="trader/state/broker.json")
-    p = sub.add_parser("flatten", help="a sell ticket that closes a symbol's position by flat_by")
+    p = sub.add_parser("flatten", help="build a local simulated exit ticket by flat_by")
     p.add_argument("--symbol", required=True)
-    p.add_argument("--qty", help="shares you hold, from get_open_position (default: trader/portfolio.json)")
+    p.add_argument("--qty", help="shares in your local paper portfolio (default: read portfolio.json)")
     p.add_argument("--orders", default="trader/orders.json", help="where the ticket is written")
     p.add_argument("--portfolio", default="trader/portfolio.json")
     p.add_argument("--plan", default="trader/plan.json")

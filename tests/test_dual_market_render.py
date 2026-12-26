@@ -1,0 +1,526 @@
+"""Automated tests for Neon-compatible DB persistence, US runner, web UI/API, and Render Free readiness."""
+
+import copy
+import datetime
+import io
+import json
+import os
+import tempfile
+import threading
+import unittest
+import urllib.error
+import urllib.request
+from pathlib import Path
+from unittest import mock
+
+from tests.test_india_cloud import _FakeHTTPResponse
+from tests.test_india_trading import (
+    _bullish_breakout_specs,
+    _make_yahoo_v8_payload,
+    _sideways_specs,
+)
+from trader.common.database import (
+    DatabaseError,
+    PostgresStore,
+    SQLiteStore,
+    migrate_local_json_to_store,
+    normalize_neon_dsn,
+    redact_dsn,
+)
+from trader.india.calendar_nse import parse_now
+from trader.india.config import DEFAULT_CONFIG as INDIA_DEFAULT_CONFIG, IndiaConfigError, IndiaPaths
+from trader.india.market_data import OfflineIndiaProvider
+from trader.india.notifier import email_settings, send_email_message
+from trader.india.portfolio import default_portfolio
+from trader.us.paper_runner import (
+    DEFAULT_US_CONFIG,
+    USConfigError,
+    USPaths,
+    OfflineUSProvider,
+    assert_us_paper_only,
+    default_us_portfolio,
+    is_us_market_open,
+    is_us_trading_day,
+    parse_us_now,
+)
+from trader.web.server import WebAuthConfig, create_http_server
+from trader.web.service import DualMarketService
+
+
+def _us_breakout_specs(base_price=10.0, target_date=datetime.date(2026, 12, 7)):
+    """Generate 25 completed 1h NYSE/NASDAQ candles ending in a clean bullish breakout at 10:30 ET."""
+    tz_est = datetime.timezone(datetime.timedelta(hours=-5))
+    trading_days = []
+    d = target_date - datetime.timedelta(days=10)
+    while d < target_date:
+        if is_us_trading_day(d)[0]:
+            trading_days.append(d)
+        d += datetime.timedelta(days=1)
+    hours = [
+        datetime.time(9, 30), datetime.time(10, 30), datetime.time(11, 30),
+        datetime.time(12, 30), datetime.time(13, 30), datetime.time(14, 30),
+    ]
+    specs = []
+    price = float(base_price)
+    deltas = [0.15, -0.08, 0.12, -0.06, 0.14, -0.08]
+    for td in trading_days[-4:]:
+        for idx, hr in enumerate(hours):
+            dt = datetime.datetime.combine(td, hr).replace(tzinfo=tz_est)
+            o = price
+            c = o + deltas[idx % len(deltas)]
+            h = max(o, c) + 0.08
+            l = min(o, c) - 0.08
+            price = c
+            specs.append((dt, round(o, 2), round(h, 2), round(l, 2), round(c, 2), 100000))
+    # Add target_date 09:30 ET bar (closes 10:30 ET) breaking 3-bar high
+    bo_dt = datetime.datetime.combine(target_date, datetime.time(9, 30)).replace(tzinfo=tz_est)
+    prev_high = max(s[2] for s in specs[-3:])
+    bo_open = round(price, 2)
+    bo_close = round(prev_high + 0.12, 2)
+    specs.append((bo_dt, bo_open, round(bo_close + 0.05, 2), round(bo_open - 0.04, 2), bo_close, 250000))
+    return specs
+
+
+def _make_us_payload(sym, specs):
+    utc = datetime.timezone.utc
+    ts = [int(dt.astimezone(utc).timestamp()) for dt, *_ in specs]
+    return {
+        "chart": {
+            "result": [{
+                "meta": {
+                    "symbol": sym,
+                    "exchangeName": "NMS",
+                    "currency": "USD",
+                    "regularMarketPrice": specs[-1][4],
+                    "regularMarketTime": ts[-1],
+                },
+                "timestamp": ts,
+                "indicators": {
+                    "quote": [{
+                        "open": [s[1] for s in specs],
+                        "high": [s[2] for s in specs],
+                        "low": [s[3] for s in specs],
+                        "close": [s[4] for s in specs],
+                        "volume": [s[5] for s in specs],
+                    }]
+                },
+            }],
+            "error": None,
+        }
+    }
+
+
+class _FakePgCursor(object):
+    def __init__(self, log):
+        self.log = log
+        self._one = None
+        self._all = []
+
+    def execute(self, sql, params=()):
+        self.log.append((sql.strip(), params))
+        if "SELECT version FROM schema_migrations" in sql:
+            self._one = (1,)
+        else:
+            self._one = None
+        self._all = []
+
+    def fetchone(self):
+        return self._one
+
+    def fetchall(self):
+        return self._all
+
+
+class _FakePgConn(object):
+    def __init__(self):
+        self.queries = []
+        self.committed = 0
+        self.rolled_back = 0
+        self.closed = False
+
+    def cursor(self):
+        return _FakePgCursor(self.queries)
+
+    def commit(self):
+        self.committed += 1
+
+    def rollback(self):
+        self.rolled_back += 1
+
+    def close(self):
+        self.closed = True
+
+
+class NeonPostgresAndMigrationTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_neon_dsn_ssl_and_postgres_store_contract(self):
+        dsn = normalize_neon_dsn("postgres://trader:supersecret@ep-frosty-123.us-east-2.aws.neon.tech/paperdb")
+        self.assertIn("sslmode=require", dsn)
+        self.assertTrue(dsn.startswith("postgresql://"))
+        self.assertNotIn("supersecret", redact_dsn(dsn))
+
+        local_dsn = normalize_neon_dsn("postgresql://user:pass@localhost:5432/devdb")
+        self.assertNotIn("sslmode=require", local_dsn)
+
+        conns = []
+        def factory(_dsn):
+            c = _FakePgConn()
+            conns.append(c)
+            return c
+
+        pg = PostgresStore(dsn, conn_factory=factory)
+        pg.ensure_schema()
+        hc = pg.healthcheck()
+        self.assertTrue(hc["ok"])
+        self.assertEqual(conns[0].committed, 1)
+        self.assertTrue(conns[0].closed)
+        self.assertTrue(any("CREATE TABLE IF NOT EXISTS portfolios" in q[0] for q in conns[0].queries))
+        self.assertTrue(any("FOR UPDATE" in q[0] for q in []) or pg.supports_for_update)
+
+        # Failed transaction triggers rollback
+        def failing_factory(_dsn):
+            c = _FakePgConn()
+            def bad_cursor():
+                raise RuntimeError("Simulated DB disconnect")
+            c.cursor = bad_cursor
+            conns.append(c)
+            return c
+
+        pg_fail = PostgresStore(dsn, conn_factory=failing_factory)
+        with self.assertRaises(RuntimeError):
+            pg_fail.load_portfolio("india")
+        self.assertEqual(conns[-1].rolled_back, 1)
+
+        # Transient connect error during Neon cold wake recovers on retry
+        wake_attempts = [0]
+        def wake_factory(_dsn):
+            wake_attempts[0] += 1
+            if wake_attempts[0] == 1:
+                raise OSError("Neon waking up")
+            return _FakePgConn()
+
+        pg_wake = PostgresStore(dsn, conn_factory=wake_factory, connect_retries=1)
+        self.assertTrue(pg_wake.healthcheck()["ok"])
+        self.assertEqual(wake_attempts[0], 2)
+
+        # RENDER=true blocks ALLOW_INSECURE_LOCAL and refuses booting without DATABASE_URL
+        with mock.patch.dict(os.environ, {"RENDER": "true", "ALLOW_INSECURE_LOCAL": "true", "DATABASE_URL": ""}, clear=False):
+            cfg_render = WebAuthConfig(allow_open_local=True)
+            self.assertFalse(cfg_render.allow_open_local)
+            from trader.web.__main__ import main as web_main
+            with mock.patch("sys.stderr", new=io.StringIO()):
+                self.assertEqual(web_main(["--port", "0"]), 1)
+
+    def test_additive_migration_preserves_india_and_us_records_and_never_overwrites(self):
+        ind_dir = self.root / "india"
+        us_dir = self.root / "us"
+        (ind_dir / "state").mkdir(parents=True)
+        (us_dir / "state").mkdir(parents=True)
+
+        ind_pf = default_portfolio(50000.0)
+        ind_pf["cash"] = 37000.0
+        ind_pf["trade_history"].append({
+            "trade_id": "PAPER-20261207-0001", "approval_id": "IND-HIST-1",
+            "symbol": "RELIANCE", "side": "BUY", "qty": 10, "price": 1300.0,
+            "charges_inr": 15.0, "date_ist": "2026-12-07",
+        })
+        (ind_dir / "portfolio.json").write_text(json.dumps(ind_pf), encoding="utf-8")
+        (ind_dir / "simulated_orders.json").write_text(json.dumps({
+            "orders": [{"approval_id": "IND-HIST-1", "symbol": "RELIANCE", "side": "buy", "qty": 10, "status": "SIMULATED"}]
+        }), encoding="utf-8")
+        (ind_dir / "state" / "scans.json").write_text(json.dumps({
+            "scans": [{"scan_id": "SCAN-1", "date_ist": "2026-12-07", "slot_ist": "2026-12-07 10:15", "status": "OK"}],
+            "processed_slots": ["2026-12-07 10:15"],
+            "latest_prices": {"RELIANCE": 1310.0},
+        }), encoding="utf-8")
+
+        us_pf = default_us_portfolio(53.74)
+        (us_dir / "portfolio.json").write_text(json.dumps(us_pf), encoding="utf-8")
+
+        store = SQLiteStore(self.root / "dual.db")
+        res1 = migrate_local_json_to_store(store, india_base_dir=ind_dir, us_base_dir=us_dir)
+        self.assertTrue(res1["india"]["portfolio_inserted"])
+        self.assertTrue(res1["us"]["portfolio_inserted"])
+        self.assertTrue(store.has_scan_slot("india", "2026-12-07 10:15"))
+        self.assertEqual(store.load_portfolio("india")["cash"], 37000.0)
+        self.assertEqual(store.load_portfolio("us")["cash"], 53.74)
+
+        # Second migration run with empty source portfolio must NOT overwrite populated DB state
+        (ind_dir / "portfolio.json").write_text(json.dumps(default_portfolio(50000.0)), encoding="utf-8")
+        res2 = migrate_local_json_to_store(store, india_base_dir=ind_dir, us_base_dir=us_dir)
+        self.assertFalse(res2["india"]["portfolio_inserted"])
+        self.assertEqual(store.load_portfolio("india")["cash"], 37000.0)
+        self.assertEqual(len(store.load_orders("india")), 1)
+
+
+class DualMarketWebAndRenderTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+
+        self.ind_fx = self.root / "ind_fx"
+        self.ind_fx.mkdir()
+        for sym, specs in (
+            ("RELIANCE", _bullish_breakout_specs(1300.0)),
+            ("TCS", _sideways_specs(2600.0)),
+            ("INFY", _sideways_specs(1200.0)),
+            ("HDFCBANK", _sideways_specs(860.0)),
+        ):
+            (self.ind_fx / ("%s.NS.json" % sym)).write_text(
+                json.dumps(_make_yahoo_v8_payload(sym, specs)), encoding="utf-8"
+            )
+
+        self.us_fx = self.root / "us_fx"
+        self.us_fx.mkdir()
+        for sym, specs in (
+            ("AAPL", _us_breakout_specs(10.0)),
+            ("MSFT", _us_breakout_specs(100.0)),  # too expensive for $53.74 -> blocked/NO TRADE or risk blocked
+            ("NVDA", _us_breakout_specs(100.0)),
+            ("SPY", _us_breakout_specs(100.0)),
+        ):
+            (self.us_fx / ("%s.json" % sym)).write_text(
+                json.dumps(_make_us_payload(sym, specs)), encoding="utf-8"
+            )
+
+        self.store = SQLiteStore(self.root / "render_sim.db")
+        self.ind_paths = IndiaPaths(self.root / "ind_rt")
+        self.us_paths = USPaths(self.root / "us_rt")
+        self.ind_paths.ensure_state_dir()
+        self.us_paths.ensure_state_dir()
+        self.ind_paths.config_path.write_text(json.dumps(INDIA_DEFAULT_CONFIG), encoding="utf-8")
+        self.us_paths.config_path.write_text(json.dumps(DEFAULT_US_CONFIG), encoding="utf-8")
+
+        self.tg_sent = []
+        self.email_sent = []
+
+        def fake_urlopen(req, timeout=15):
+            url = req.full_url if hasattr(req, "full_url") else str(req)
+            body = json.loads(req.data.decode("utf-8")) if getattr(req, "data", None) else {}
+            if "api.resend.com" in url or "api.brevo.com" in url:
+                self.email_sent.append((url, body))
+                return _FakeHTTPResponse({"id": "email-1"})
+            self.tg_sent.append((url, body))
+            return _FakeHTTPResponse({"ok": True, "result": {"message_id": len(self.tg_sent)}})
+
+        self.fake_urlopen = fake_urlopen
+        self.env = mock.patch.dict(
+            os.environ,
+            {
+                "TELEGRAM_BOT_TOKEN": "123:SECRET_TOKEN",
+                "TELEGRAM_CHAT_ID": "998877",
+                "TELEGRAM_USER_ID": "112233",
+                "TELEGRAM_WEBHOOK_SECRET": "wh-secret-999",
+                "EMAIL_PROVIDER": "resend",
+                "RESEND_API_KEY": "re_secret_key",
+                "EMAIL_FROM": "alerts@example.com",
+                "EMAIL_TO": "user@example.com",
+                "DASHBOARD_PASSWORD": "dash-pass-123",
+                "DASHBOARD_TOKEN": "dash-tok-456",
+                "CRON_SECRET": "cron-sec-789",
+            },
+            clear=False,
+        )
+        self.env.start()
+
+    def tearDown(self):
+        self.env.stop()
+        self.tmp.cleanup()
+
+    def _service(self):
+        return DualMarketService(
+            store=self.store,
+            india_paths=self.ind_paths,
+            us_paths=self.us_paths,
+            india_provider=OfflineIndiaProvider(self.ind_fx),
+            us_provider=OfflineUSProvider(self.us_fx),
+            notify_urlopen_fn=self.fake_urlopen,
+        )
+
+    def test_paper_only_protections_and_us_holiday_clock(self):
+        for bad_k in ("paper", "live_enabled", "allow_short", "allow_margin", "allow_options", "manual_approval_required"):
+            bad = copy.deepcopy(DEFAULT_US_CONFIG)
+            bad[bad_k] = (bad_k in ("live_enabled", "allow_short", "allow_margin", "allow_options"))
+            with self.assertRaises(USConfigError):
+                assert_us_paper_only(bad)
+
+        bad_ind = copy.deepcopy(INDIA_DEFAULT_CONFIG)
+        bad_ind["live_enabled"] = True
+        with self.assertRaises(IndiaConfigError):
+            DualMarketService(store=self.store, india_cfg=bad_ind)
+
+        self.assertFalse(is_us_trading_day(datetime.date(2026, 12, 25))[0])
+        self.assertTrue(is_us_market_open(parse_us_now("2026-12-24 12:30"))[0])
+        self.assertFalse(is_us_market_open(parse_us_now("2026-12-24 13:00"))[0])  # Christmas Eve early close
+
+    def test_https_email_transports_resend_and_brevo(self):
+        calls = []
+        def opener(req, timeout=15):
+            calls.append((req.full_url, json.loads(req.data.decode("utf-8"))))
+            return _FakeHTTPResponse({"id": "ok"})
+
+        with mock.patch.dict(os.environ, {"EMAIL_PROVIDER": "resend", "RESEND_API_KEY": "rk"}, clear=False):
+            ok, cfg = email_settings(INDIA_DEFAULT_CONFIG)
+            self.assertTrue(ok)
+            self.assertEqual(cfg["transport"], "resend")
+            self.assertTrue(send_email_message(cfg, "Subj", "Body", urlopen_fn=opener))
+            self.assertIn("api.resend.com", calls[-1][0])
+
+        with mock.patch.dict(os.environ, {"EMAIL_PROVIDER": "brevo", "BREVO_API_KEY": "bk"}, clear=False):
+            ok, cfg = email_settings(INDIA_DEFAULT_CONFIG)
+            self.assertTrue(ok)
+            self.assertEqual(cfg["transport"], "brevo")
+            self.assertTrue(send_email_message(cfg, "Subj", "Body", urlopen_fn=opener))
+            self.assertIn("api.brevo.com", calls[-1][0])
+
+    def test_non_blocking_web_api_manual_scans_approvals_cron_webhook_and_recovery(self):
+        svc = self._service()
+        auth = WebAuthConfig()
+        httpd = create_http_server(svc, auth, host="127.0.0.1", port=0)
+        port = httpd.server_address[1]
+        t = threading.Thread(target=httpd.serve_forever, daemon=True)
+        t.start()
+
+        def http_call(path, *, method="GET", body=None, headers=None):
+            data = json.dumps(body).encode("utf-8") if body is not None else None
+            hdrs = dict(headers or {})
+            if data is not None and "Content-Type" not in hdrs:
+                hdrs["Content-Type"] = "application/json"
+            req = urllib.request.Request("http://127.0.0.1:%d%s" % (port, path), data=data, headers=hdrs, method=method)
+            try:
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    return resp.status, resp.read().decode("utf-8")
+            except urllib.error.HTTPError as exc:
+                return exc.code, exc.read().decode("utf-8")
+
+        try:
+            # 1. Health endpoint & unauthenticated rejection
+            st, raw = http_call("/healthz")
+            self.assertEqual(st, 200)
+            hc = json.loads(raw)
+            self.assertTrue(hc["ok"] and hc["paper"] and not hc["live_enabled"])
+            st_unauth, _ = http_call("/api/dashboard")
+            self.assertEqual(st_unauth, 401)
+
+            hdr = {"Authorization": "Bearer dash-tok-456"}
+
+            # 2. Manual India scan + Manual US scan (isolated INR & USD!)
+            ind_time = parse_now("2026-12-07 10:20")
+            ind_rec = svc.manual_scan("india", allow_closed=False, notify=True, now_utc=ind_time)
+            self.assertEqual(ind_rec["status"], "OK")
+            self.assertEqual(len(ind_rec["tickets_created"]), 1)
+            ind_aid = ind_rec["tickets_created"][0]
+
+            us_time = parse_us_now("2026-12-07 10:35")
+            us_rec = svc.manual_scan("us", allow_closed=False, notify=True, now_utc=us_time)
+            self.assertEqual(us_rec["status"], "OK")
+            self.assertEqual(len(us_rec["tickets_created"]), 1)
+            us_aid = us_rec["tickets_created"][0]
+
+            # Verify HTTPS email & Telegram alerts delivered for BOTH markets
+            self.assertGreaterEqual(len(self.tg_sent), 2)
+            self.assertGreaterEqual(len(self.email_sent), 2)
+
+            # 3. Dashboard HTML & API renders separate INR and USD portfolios safely
+            st_dash, dash_html = http_call("/", headers=hdr)
+            self.assertEqual(st_dash, 200)
+            self.assertIn('name="viewport"', dash_html)
+            self.assertIn("India NSE (INR)", dash_html)
+            self.assertIn("US Equities (USD)", dash_html)
+            self.assertIn(ind_aid, dash_html)
+            self.assertIn(us_aid, dash_html)
+
+            # 4. Telegram webhook security: reject bad secret & bad user; approve India via webhook
+            bad_wh_st, _ = http_call(
+                "/telegram/webhook", method="POST",
+                body={"update_id": 1, "message": {"from": {"id": 112233}, "chat": {"id": 998877}, "text": "/status"}},
+                headers={"X-Telegram-Bot-Api-Secret-Token": "wrong"},
+            )
+            self.assertEqual(bad_wh_st, 403)
+
+            res_ind = svc.handle_telegram_webhook(
+                {"update_id": 2, "callback_query": {"id": "cb-ind-1", "from": {"id": 112233}, "message": {"message_id": 77, "chat": {"id": 998877}}, "data": "APPROVE:" + ind_aid}},
+                secret_header="wh-secret-999",
+                now_utc=ind_time,
+            )
+            self.assertEqual(res_ind["status"], "APPROVED_SIMULATED")
+            self.assertTrue(any("answerCallbackQuery" in u for u, _ in self.tg_sent))
+            self.assertTrue(any("editMessageReplyMarkup" in u for u, _ in self.tg_sent))
+
+            # Duplicate approval via API fails cleanly
+            st_dup, dup_raw = http_call("/api/approve", method="POST", body={"approval_id": ind_aid}, headers=hdr)
+            self.assertEqual(st_dup, 400)
+            self.assertEqual(json.loads(dup_raw)["status"], "ALREADY_DECIDED")
+
+            # Approve US via authenticated API (no real broker, updates USD $53.74 separately)
+            us_res = svc.decide_ticket(us_aid, "YES", source="API", now_utc=us_time)
+            self.assertEqual(us_res["status"], "APPROVED_SIMULATED")
+
+            # 5. Cron endpoint auth + duplicate slot prevention
+            st_cron_bad, _ = http_call("/api/cron/scan", method="POST")
+            self.assertEqual(st_cron_bad, 401)
+            cron_hdr = {"Authorization": "Bearer cron-sec-789"}
+            st_cron_ok, _ = http_call("/api/cron/scan", method="POST", headers=cron_hdr)
+            self.assertEqual(st_cron_ok, 200)
+
+            cron1 = svc.cron_tick(now_utc=parse_now("2026-12-07 11:20"), notify=False)
+            self.assertEqual(cron1["india"]["status"], "OK")
+            cron2 = svc.cron_tick(now_utc=parse_now("2026-12-07 11:25"), notify=False)
+            self.assertEqual(cron2["india"]["status"], "DUPLICATE_SLOT_SKIPPED")
+
+            # 6. Simulated container wipe / restart recovery via brand-new DualMarketService on same DB
+            svc2 = self._service()
+            snap = svc2.dashboard_snapshot(now_utc=parse_now("2026-12-07 11:25"))
+            self.assertLess(snap["india"]["summary"]["cash"], 50000.0)
+            self.assertEqual(len(snap["india"]["trade_history"]), 1)
+            self.assertLess(snap["us"]["summary"]["cash"], 53.74)
+            self.assertEqual(len(snap["us"]["trade_history"]), 1)
+            self.assertEqual(snap["india"]["summary"]["currency"], "INR")
+            self.assertEqual(snap["us"]["summary"]["currency"], "USD")
+
+            # 7. US rejection, expired ticket, and US daily loss limit validation
+            store2 = SQLiteStore(self.root / "us_reject_exp.db")
+            ind2 = IndiaPaths(self.root / "ind2")
+            us2 = USPaths(self.root / "us2")
+            ind2.ensure_state_dir()
+            us2.ensure_state_dir()
+            svc_us = DualMarketService(
+                store=store2, india_paths=ind2, us_paths=us2,
+                india_provider=OfflineIndiaProvider(self.ind_fx),
+                us_provider=OfflineUSProvider(self.us_fx),
+                notify_urlopen_fn=self.fake_urlopen,
+            )
+            us_scan_r = svc_us.manual_scan("us", allow_closed=False, notify=False, now_utc=us_time)
+            aid_us_rej = us_scan_r["tickets_created"][0]
+            rej_out = svc_us.decide_ticket(aid_us_rej, "NO", source="Telegram webhook", now_utc=us_time)
+            self.assertEqual(rej_out["status"], "REJECTED")
+            self.assertEqual(svc_us.dashboard_snapshot(now_utc=us_time)["us"]["summary"]["cash"], 53.74)
+
+            # Expired ticket (> 90 min later) is rejected cleanly without touching portfolio
+            us_fx2 = self.root / "us_fx2"
+            us_fx2.mkdir()
+            (us_fx2 / "AAPL.json").write_text(json.dumps(_make_us_payload("AAPL", _us_breakout_specs(10.0))), encoding="utf-8")
+            store3 = SQLiteStore(self.root / "us_exp.db")
+            svc_exp = DualMarketService(
+                store=store3, india_paths=IndiaPaths(self.root / "ind3"), us_paths=USPaths(self.root / "us3"),
+                india_provider=OfflineIndiaProvider(self.ind_fx), us_provider=OfflineUSProvider(us_fx2),
+                notify_urlopen_fn=self.fake_urlopen,
+            )
+            exp_rec = svc_exp.manual_scan("us", allow_closed=False, notify=False, now_utc=us_time)
+            aid_exp = exp_rec["tickets_created"][0]
+            late_us = us_time + datetime.timedelta(minutes=120)
+            exp_out = svc_exp.decide_ticket(aid_exp, "YES", source="Web dashboard", now_utc=late_us)
+            self.assertEqual(exp_out["status"], "EXPIRED")
+            self.assertEqual(svc_exp.dashboard_snapshot(now_utc=late_us)["us"]["summary"]["cash"], 53.74)
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+
+if __name__ == "__main__":
+    unittest.main()

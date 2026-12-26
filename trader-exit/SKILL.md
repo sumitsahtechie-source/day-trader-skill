@@ -123,10 +123,7 @@ make a plan pass, and never calls a stop a guarantee.
 ## Safety
 
 - Education and tooling, not financial advice. A PASS is a rules check, not a recommendation.
-- Paper trading by default (`"paper": true`). Going live is the user's own decision, in their own config.
-- Nothing in this pack places an order except trader-broker, and only when all three hold: trader-risk
-  passed that exact order today, the user typed an explicit yes for that one order in the chat, and the
-  user clicked Allow once on Claude's own card because the order tool is set to "Needs approval"
-  (Customize > Connectors > tool permissions). Never set an order tool to "Always allow".
-- No options, margin, short selling or leverage unless the config allows it and the user confirms.
-- Broker keys live in environment variables or the Claude Desktop config, never in the chat.
+- The order workflow is local paper simulation only. It never connects to a broker or submits real orders.
+- A local simulation requires a fresh PASS for the exact order, an explicit user yes for that one ticket, and `--allow-once`.
+- No API keys or broker credentials are needed. Keep `paper` true and `live_enabled` false.
+- No options, margin, short selling or leverage are enabled in this paper-only build.

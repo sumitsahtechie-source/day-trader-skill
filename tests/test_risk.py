@@ -203,11 +203,24 @@ class DayTradeChecks(unittest.TestCase):
         three = {"orders": [placed("AAPL"), placed("AMD"), placed("NVDA")]}
         res = check.check([tsla()], cfg(), state=three, now=at(NOW))
         why = reasons(res)
-        self.assertIn("trades: 3 entries placed today", why)
+        self.assertIn("trades: 3 entries placed/simulated today", why)
         self.assertIn("daily loss: $140.64 already at risk today plus $46.88 for this one = $187.52, over your $150",
                       why)
         yesterday = {"orders": [placed(s, day="2026-10-16") for s in ("AAPL", "AMD", "NVDA")]}
         self.assertEqual(verdicts(check.check([tsla()], cfg(), state=yesterday, now=at(NOW))), ["PASS"])
+
+    def test_indian_market_is_blocked_by_us_only_risk_engine(self):
+        with self.assertRaises(check.RiskError):
+            check.check([tsla()], dict(cfg(), market="india"), state={}, now=at(NOW))
+
+    def test_local_paper_simulations_count_toward_daily_risk_limits(self):
+        st = {"orders": [placed("AAPL", status="simulated"),
+                         placed("AMD", status="simulated"),
+                         placed("NVDA", status="simulated")]}
+        res = check.check([tsla()], cfg(), state=st, now=at(NOW))
+        self.assertEqual(verdicts(res), ["BLOCK"])
+        self.assertIn("trades: 3 entries placed/simulated today", reasons(res))
+        self.assertEqual(res["today"]["entries_placed"], 3)
 
     def test_exits_and_declines_do_not_count_as_trades(self):
         st = {"orders": [placed("AAPL"), placed("AAPL", side="sell", kind="exit", max_loss=None),

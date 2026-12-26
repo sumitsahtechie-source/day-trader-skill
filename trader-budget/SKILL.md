@@ -6,7 +6,7 @@ description: >-
   the whole shares that fit inside four limits (max loss per trade, position
   cap, max order, cash after your buffer), says which limit decided it, and
   writes ONE bracket order (entry, stop-loss, take-profit) to
-  trader/orders.json in the exact shape of Alpaca's place_stock_order. A stop
+  trader/orders.json in a broker-shaped JSON format consumed only by the local paper simulator. A stop
   too far away for your max loss is a plain refusal, not a smaller order.
   Nothing is placed. Use when the user says "how many shares", "size this
   trade", "how much should I buy", "I have $5,000", "I only want to risk $50
@@ -61,7 +61,7 @@ If `trader/config.json` does not exist, copy `config.example.json` into
   **min_reward_risk** (1.0), **require_stop** (true), **no_entries_before** / **no_entries_after**
   ("09:45" / "15:30") and **flat_by** ("15:55"), all New York time.
 - **blocked**: tickers they never want to trade.
-- Keep **paper** true until they have watched it work on a paper account.
+- Keep **paper** true and **live_enabled** false; this build supports local simulation only.
 
 ## Step 2: size the trade
 
@@ -69,7 +69,7 @@ If `trader/config.json` does not exist, copy `config.example.json` into
 python3 "${CLAUDE_SKILL_DIR}/size.py" --write
 ```
 
-Whole shares only: Alpaca takes no fractions in a bracket order. The size is
+Whole shares only in this simulator's bracket-order format; this is not an Alpaca API connection. The size is
 the smallest of four limits:
 
 | limit | shares |
@@ -93,8 +93,8 @@ the reason to the user in one line.
 ## Step 3: show the user
 
 Show the four limits, which one decided the size, the shares, the dollars
-and the max loss at the stop. Say plainly that a stop is an order, not a
-promise: in a fast market it can fill below the stop. Then hand over to
+and the max loss at the stop. Say plainly that a planned stop is not a guarantee: in a real market a stop can fill below
+its trigger price. This local simulator does not submit protective orders. Then hand over to
 `/trader-risk`.
 
 ## Example: the reel
@@ -120,8 +120,8 @@ share. The example config: $5,000 budget, 10% cash buffer, $50 max loss.
           "setup": "orb", "entry_time": "10:15 AM", "flat_by": "15:55"}}
 ```
 
-`why` and `plan` are notes for trader-risk and trader-broker. They are never
-sent to Alpaca. With the stop at 300.00 instead, one share would risk 64.18,
+`why` and `plan` are notes for trader-risk and trader-broker. They stay
+inside the local project and are never sent to any broker. With the stop at 300.00 instead, one share would risk 64.18,
 more than the $50 max loss: no order. At 10:52 the real quote was 366.48, so
 the same plan sizes to 6 shares at 8.16 a share, and reward:risk falls to
 0.44: refused, because the move it was waiting for has mostly happened.
@@ -146,7 +146,8 @@ a separate config (`--config`) for a long-term split.
 - Never size money the user has not said is for this. Ask for the budget and the max loss.
 - Every number comes from the config, the plan or the prices. Nothing is guessed.
 - No projections: never say what a trade will make. A target is a plan, not a forecast.
-- Free Yahoo prices are unofficial and can lag. The broker's price is the one that fills.
+- Free Yahoo prices are unofficial and can lag. No broker is connected; a real
+  broker quote or execution price may differ from this local estimate.
 
 ## What it never does
 
@@ -157,10 +158,7 @@ margin or short positions.
 ## Safety
 
 - Education and tooling, not financial advice. A PASS is a rules check, not a recommendation.
-- Paper trading by default (`"paper": true`). Going live is the user's own decision, in their own config.
-- Nothing in this pack places an order except trader-broker, and only when all three hold: trader-risk
-  passed that exact order today, the user typed an explicit yes for that one order in the chat, and the
-  user clicked Allow once on Claude's own card because the order tool is set to "Needs approval"
-  (Customize > Connectors > tool permissions). Never set an order tool to "Always allow".
-- No options, margin, short selling or leverage unless the config allows it and the user confirms.
-- Broker keys live in environment variables or the Claude Desktop config, never in the chat.
+- The order workflow is local paper simulation only. It never connects to a broker or submits real orders.
+- A local simulation requires a fresh PASS for the exact order, an explicit user yes for that one ticket, and `--allow-once`.
+- No API keys or broker credentials are needed. Keep `paper` true and `live_enabled` false.
+- No options, margin, short selling or leverage are enabled in this paper-only build.

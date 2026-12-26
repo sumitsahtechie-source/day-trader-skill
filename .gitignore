@@ -1,24 +1,40 @@
 __pycache__/
 *.py[cod]
+*.lock
+*.tmp
+*.backup
 
-# Keep local runtime data private by default
+# Runtime account data, positions, credentials, and caches stay local.
 trader/*
-
-# Track custom Python runtime modules
+!trader/config.example.json
+!trader/portfolio.example.json
 !trader/common/
 !trader/us/
 !trader/india/
+!trader/web/
+!trader/render/
 
 trader/common/*
 !trader/common/*.py
 
+trader/web/*
+!trader/web/*.py
+
+trader/render/*
+!trader/render/Dockerfile
+!trader/render/render.yaml
+!trader/render/requirements.txt
+!trader/render/.env.example
+!trader/render/*.md
+
 trader/us/*
 !trader/us/*.py
+!trader/us/*.example.json
 
 trader/india/*
 !trader/india/*.py
-
-# Never upload private trading data
-*.lock
-*.tmp
-*.backup
+!trader/india/*.example.json
+!trader/india/Dockerfile
+!trader/india/docker-compose.yml
+!trader/india/.env.example
+!trader/india/*.md
