@@ -638,6 +638,9 @@ class DualMarketService(object):
     def handle_telegram_webhook(self, update, *, secret_header="", now_utc=None):
         """Process inbound Telegram webhook update with secret header + chat_id + user_id checks."""
         expected_secret = os.environ.get("TELEGRAM_WEBHOOK_SECRET", "").strip()
+        is_render = os.environ.get("RENDER", "").strip().lower() in ("1", "true", "yes")
+        if is_render and not expected_secret:
+            return {"status": "unauthorized_webhook_secret"}
         if expected_secret and not hmac.compare_digest(str(secret_header or ""), expected_secret):
             return {"status": "unauthorized_webhook_secret"}
 
