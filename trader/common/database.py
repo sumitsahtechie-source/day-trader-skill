@@ -416,9 +416,16 @@ class _SqlStoreBase(DualMarketStore):
 
         def _tx(cur):
             if only_if_absent:
-                self._exec(cur, "SELECT 1 FROM portfolios WHERE market = %s", (market,))
-                if cur.fetchone():
-                    return False
+                self._exec(
+                    cur,
+                    """
+                    INSERT INTO portfolios (market, currency, initial_capital, cash, payload_json, updated_at_utc)
+                    VALUES (%s, %s, %s, %s, %s, %s)
+                    ON CONFLICT (market) DO NOTHING
+                    """,
+                    (market, ccy, init_cap, cash, payload, now),
+                )
+                return getattr(cur, "rowcount", 1) != 0
             self._exec(
                 cur,
                 """

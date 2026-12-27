@@ -40,7 +40,7 @@ class Repo(unittest.TestCase):
 
     def test_root_matches_the_reel(self):
         root = sorted(d for d in os.listdir(ROOT)
-                       if not d.startswith(".git") and d != "trader")
+                       if d not in (".git", ".github", ".gitignore") and d != "trader")
         self.assertEqual(root, sorted([".claude-plugin", "LICENSE", "README.md", "VALIDATION_REPORT.md", "tests"] + SKILLS))
 
     def test_frontmatter_name_and_description(self):

@@ -805,6 +805,132 @@ class DualMarketWebAndRenderTests(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_save_portfolio_only_if_absent_atomic_and_concurrent(self):
+        # 1. PostgresStore issues single atomic INSERT ... ON CONFLICT (market) DO NOTHING
+        dsn = "postgres://trader:pw@ep-cool-123.us-east-2.aws.neon.tech/paperdb"
+        pg_logs = []
+        rowcounts = [1, 0]
+
+        class _RowCountCursor(_FakePgCursor):
+            def __init__(self, log, rc):
+                super().__init__(log)
+                self.rowcount = rc
+
+        def pg_factory(_dsn):
+            c = _FakePgConn()
+            rc = rowcounts.pop(0) if rowcounts else 1
+            def mk_cur():
+                cur = _RowCountCursor(c.queries, rc)
+                pg_logs.append(c.queries)
+                return cur
+            c.cursor = mk_cur
+            return c
+
+        pg = PostgresStore(dsn, conn_factory=pg_factory)
+        pf1 = default_portfolio(50000.0)
+        pf2 = default_portfolio(99999.0)
+        self.assertTrue(pg.save_portfolio("india", pf1, only_if_absent=True))
+        self.assertFalse(pg.save_portfolio("india", pf2, only_if_absent=True))
+        first_sql = pg_logs[0][0][0]
+        self.assertIn("ON CONFLICT (market) DO NOTHING", first_sql)
+        self.assertNotIn("DO UPDATE", first_sql)
+        self.assertEqual(len(pg_logs[0]), 1)
+
+        # 2. Concurrent writers with only_if_absent=True never overwrite the winning initial insert
+        store = SQLiteStore(self.root / "concurrent_pf.db")
+        store.ensure_schema()
+        barrier = threading.Barrier(4)
+        results = []
+        lock = threading.Lock()
+
+        def worker(idx):
+            pf = default_portfolio(50000.0 + idx)
+            pf["cash"] = 41000.0 if idx == 0 else 1000.0 * idx
+            barrier.wait(timeout=5)
+            inserted = store.save_portfolio("india", pf, only_if_absent=True)
+            with lock:
+                results.append((idx, inserted, pf["cash"]))
+
+        threads = [threading.Thread(target=worker, args=(i,)) for i in range(4)]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join(timeout=10)
+
+        winners = [r for r in results if r[1] is True]
+        losers = [r for r in results if r[1] is False]
+        self.assertEqual(len(winners), 1)
+        self.assertEqual(len(losers), 3)
+        self.assertEqual(store.load_portfolio("india")["cash"], winners[0][2])
+
+        # 3. only_if_absent=False preserves overwrite/update semantics
+        updated = store.load_portfolio("india")
+        updated["cash"] = 35500.0
+        self.assertTrue(store.save_portfolio("india", updated, only_if_absent=False))
+        self.assertEqual(store.load_portfolio("india")["cash"], 35500.0)
+
+    def test_telegram_webhook_secret_render_fail_closed_and_local_mode(self):
+        svc = self._service()
+        srv = create_http_server(svc, WebAuthConfig(dashboard_password="pw"), host="127.0.0.1", port=0)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            port = srv.server_address[1]
+            payload = {
+                "update_id": 901,
+                "message": {"from": {"id": 112233}, "chat": {"id": 998877}, "text": "/status"},
+            }
+
+            def post_webhook(secret_hdr=None):
+                hdrs = {"Content-Type": "application/json"}
+                if secret_hdr is not None:
+                    hdrs["X-Telegram-Bot-Api-Secret-Token"] = secret_hdr
+                req = urllib.request.Request(
+                    "http://127.0.0.1:%d/telegram/webhook" % port,
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers=hdrs,
+                    method="POST",
+                )
+                try:
+                    with urllib.request.urlopen(req, timeout=5) as resp:
+                        return resp.status, json.loads(resp.read().decode("utf-8"))
+                except urllib.error.HTTPError as exc:
+                    body = json.loads(exc.read().decode("utf-8"))
+                    exc.close()
+                    return exc.code, body
+
+            # 1. RENDER=true with missing TELEGRAM_WEBHOOK_SECRET MUST fail closed (403)
+            with mock.patch.dict(os.environ, {"RENDER": "true", "TELEGRAM_WEBHOOK_SECRET": ""}, clear=False):
+                st, body = post_webhook("anything")
+                self.assertEqual(st, 403)
+                self.assertEqual(body["status"], "unauthorized_webhook_secret")
+
+            # 2. RENDER=true with configured secret: wrong -> 403, right -> 200
+            with mock.patch.dict(os.environ, {"RENDER": "true", "TELEGRAM_WEBHOOK_SECRET": "prod-wh-secret"}, clear=False):
+                st_bad, body_bad = post_webhook("wrong-secret")
+                self.assertEqual(st_bad, 403)
+                self.assertEqual(body_bad["status"], "unauthorized_webhook_secret")
+                st_ok, body_ok = post_webhook("prod-wh-secret")
+                self.assertEqual(st_ok, 200)
+                self.assertEqual(body_ok["status"], "info_replied")
+
+            # 3. Local dev (RENDER unset) without TELEGRAM_WEBHOOK_SECRET preserves local access for verified chat/user
+            with mock.patch.dict(os.environ, {"RENDER": "", "TELEGRAM_WEBHOOK_SECRET": ""}, clear=False):
+                st_loc, body_loc = post_webhook()
+                self.assertEqual(st_loc, 200)
+                self.assertEqual(body_loc["status"], "info_replied")
+
+            # 4. Local dev WITH TELEGRAM_WEBHOOK_SECRET still enforces constant-time match
+            with mock.patch.dict(os.environ, {"RENDER": "", "TELEGRAM_WEBHOOK_SECRET": "local-sec"}, clear=False):
+                st_loc_bad, _ = post_webhook("bad")
+                self.assertEqual(st_loc_bad, 403)
+                st_loc_ok, body_loc_ok = post_webhook("local-sec")
+                self.assertEqual(st_loc_ok, 200)
+                self.assertEqual(body_loc_ok["status"], "info_replied")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()
