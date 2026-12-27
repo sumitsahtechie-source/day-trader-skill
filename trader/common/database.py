@@ -10,9 +10,10 @@ import copy
 import datetime
 import json
 import os
+import re
 import sqlite3
 from pathlib import Path
-from urllib.parse import parse_qsl, urlencode, urlparse, urlunparse
+from urllib.parse import parse_qsl, unquote, urlencode, urlparse, urlunparse
 
 
 SCHEMA_VERSION = 1
@@ -133,8 +134,14 @@ POSTGRES_DDL = (
 )
 
 
-class DatabaseError(Exception):
+class DatabaseError(RuntimeError):
     """Raised on database configuration, migration, constraint, or integrity errors."""
+
+
+_SENSITIVE_PARAM_KEYS = frozenset({
+    "password", "passwd", "pwd", "secret", "token", "api_key", "apikey",
+    "sslpassword", "sslkey", "sslcert", "sslrootcert",
+})
 
 
 def utc_now_iso():
@@ -159,17 +166,94 @@ def normalize_neon_dsn(dsn):
 
 
 def redact_dsn(dsn):
-    """Strip password from PostgreSQL DSN before logging."""
+    """Strip credentials and sensitive query params from a database URL before logging."""
     try:
-        parsed = urlparse(str(dsn or ""))
-        if parsed.password:
-            netloc = "%s:[REDACTED]@%s" % (parsed.username or "user", parsed.hostname or "")
-            if parsed.port:
-                netloc += ":%d" % parsed.port
+        parsed = urlparse(str(dsn or "").strip())
+        if parsed.scheme not in ("postgresql", "postgres"):
+            return "<redacted-dsn>"
+        netloc = parsed.hostname or ""
+        if parsed.port:
+            netloc = "%s:%d" % (netloc, parsed.port)
+        if parsed.username or parsed.password:
+            user_part = "[REDACTED]" if parsed.password else (parsed.username or "user")
+            if parsed.password:
+                netloc = "%s:[REDACTED]@%s" % (user_part, netloc)
+            else:
+                netloc = "%s@%s" % (user_part, netloc)
+        if parsed.query:
+            clean_q = [
+                (k, "[REDACTED]" if k.lower() in _SENSITIVE_PARAM_KEYS else v)
+                for k, v in parse_qsl(parsed.query, keep_blank_values=True)
+            ]
+            parsed = parsed._replace(query=urlencode(clean_q))
+        if netloc or parsed.path:
             return urlunparse(parsed._replace(netloc=netloc))
     except Exception:
         pass
     return "<redacted-dsn>"
+
+
+def sanitize_db_error(exc_or_text, *, dsn=None, extra_secrets=None):
+    """Scrub DATABASE_URL, passwords, tokens, and connection secrets from exception text."""
+    text = str(exc_or_text or "")
+    candidates = []
+    for raw_u in (dsn, os.environ.get("DATABASE_URL", "")):
+        u = str(raw_u or "").strip()
+        if not u:
+            continue
+        candidates.append((u, redact_dsn(u)))
+        try:
+            norm = normalize_neon_dsn(u)
+            if norm != u:
+                candidates.append((norm, redact_dsn(norm)))
+        except Exception:
+            pass
+        try:
+            parsed = urlparse(u if not u.startswith("postgres://") else "postgresql://" + u[len("postgres://"):])
+            for sec in (parsed.password, unquote(parsed.password or "")):
+                if sec:
+                    candidates.append((sec, "[REDACTED]"))
+            for k, v in parse_qsl(parsed.query or "", keep_blank_values=True):
+                if k.lower() in _SENSITIVE_PARAM_KEYS and v:
+                    candidates.append((v, "[REDACTED]"))
+                    candidates.append((unquote(v), "[REDACTED]"))
+        except Exception:
+            pass
+
+    for sec in (extra_secrets or ()):
+        s = str(sec or "")
+        if s:
+            candidates.append((s, "[REDACTED]"))
+
+    # Replace longer strings (full URLs) before shorter substrings (passwords)
+    for secret, replacement in sorted(candidates, key=lambda pair: len(pair[0]), reverse=True):
+        if secret:
+            text = text.replace(secret, replacement)
+
+    # Generic URI credentials scrubbing (handles arbitrary/embedded DSNs)
+    text = re.sub(
+        r"(?i)\b((?:postgres(?:ql)?|mysql|redis|amqps?|https?)://)([^:\s/@\"']+):([^@\s/\"']+)@",
+        r"\1[REDACTED]:[REDACTED]@",
+        text,
+    )
+    text = re.sub(
+        r"(?i)\b((?:postgres(?:ql)?|mysql|redis|amqps?)://)([^@\s/\"']+)@",
+        r"\1[REDACTED]@",
+        text,
+    )
+    # Sensitive URL query params
+    text = re.sub(
+        r"(?i)([?&](?:password|passwd|pwd|secret|token|api_key|apikey|sslpassword|sslkey|sslcert|sslrootcert)=)[^&\s'\"<>]+",
+        r"\1[REDACTED]",
+        text,
+    )
+    # Libpq / key=value connection details
+    text = re.sub(
+        r"(?i)\b(password|passwd|pwd|sslpassword|sslkey|secret|token|api_key|apikey|user|username)\s*=\s*(?:'[^']*'|\"[^\"]*\"|[^\s,;)]+)",
+        r"\1=[REDACTED]",
+        text,
+    )
+    return text
 
 
 def _open_postgres_connection(dsn):
@@ -273,12 +357,18 @@ class _SqlStoreBase(DualMarketStore):
             result = fn(cur)
             conn.commit()
             return result
-        except Exception:
+        except DatabaseError:
             try:
                 conn.rollback()
             except Exception:
                 pass
             raise
+        except Exception as exc:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            raise DatabaseError(sanitize_db_error(exc, dsn=getattr(self, "dsn", None))) from None
         finally:
             try:
                 conn.close()
@@ -748,6 +838,62 @@ class _SqlStoreBase(DualMarketStore):
 
         return self._run_tx(_tx)
 
+    def get_notice_channels(self, state_key, notice_key):
+        """Return confirmed delivery flags {'telegram': bool, 'email': bool} for `notice_key`."""
+        doc = self.get_runtime_state(state_key, default={}) or {}
+        if isinstance(doc.get("channels"), dict):
+            entry = doc["channels"].get(notice_key)
+            if isinstance(entry, dict):
+                return {"telegram": bool(entry.get("telegram")), "email": bool(entry.get("email"))}
+        if notice_key in (doc.get("keys") or []):
+            return {"telegram": True, "email": True}
+        return {"telegram": False, "email": False}
+
+    def mark_notice_channel(self, state_key, notice_key, channel, max_entries=200):
+        """Atomically record confirmed delivery for a single notification channel."""
+        now = utc_now_iso()
+        skey = str(state_key)
+        nkey = str(notice_key)
+        ch = str(channel)
+        lock_suffix = " FOR UPDATE" if self.supports_for_update else ""
+
+        def _tx(cur):
+            self._exec(cur, "SELECT payload_json FROM runtime_state WHERE state_key = %s" + lock_suffix, (skey,))
+            row = cur.fetchone()
+            doc = json.loads(row[0]) if row else {}
+            if not isinstance(doc, dict):
+                doc = {}
+            channels = doc.get("channels")
+            if not isinstance(channels, dict):
+                channels = {}
+                # Preserve legacy list entries if present
+                for old_k in (doc.get("keys") or []):
+                    channels[str(old_k)] = {"telegram": True, "email": True}
+            entry = dict(channels.get(nkey) or {})
+            entry[ch] = True
+            # Move updated key to end and bound retained keys
+            channels.pop(nkey, None)
+            channels[nkey] = entry
+            if len(channels) > int(max_entries):
+                excess = len(channels) - int(max_entries)
+                for old_k in list(channels.keys())[:excess]:
+                    channels.pop(old_k, None)
+            doc = {"channels": channels}
+            self._exec(
+                cur,
+                """
+                INSERT INTO runtime_state (state_key, payload_json, updated_at_utc)
+                VALUES (%s, %s, %s)
+                ON CONFLICT (state_key) DO UPDATE SET
+                    payload_json = EXCLUDED.payload_json,
+                    updated_at_utc = EXCLUDED.updated_at_utc
+                """,
+                (skey, json.dumps(doc), now),
+            )
+            return True
+
+        return self._run_tx(_tx)
+
 
 class PostgresStore(_SqlStoreBase):
     """Neon-compatible PostgreSQL store (accepts DATABASE_URL or injected conn_factory)."""
@@ -774,8 +920,8 @@ class PostgresStore(_SqlStoreBase):
             except Exception as exc:
                 last_exc = exc
                 if attempt >= self._connect_retries:
-                    raise
-        raise last_exc
+                    raise DatabaseError(sanitize_db_error(exc, dsn=self.dsn)) from None
+        raise DatabaseError(sanitize_db_error(last_exc, dsn=self.dsn))
 
 
 class SQLiteStore(_SqlStoreBase):
@@ -801,9 +947,12 @@ def build_store_from_env(*, db_url=None, sqlite_path=None):
     """Create PostgresStore if DATABASE_URL is configured, SQLiteStore if sqlite_path is set, else None."""
     url = str(db_url if db_url is not None else os.environ.get("DATABASE_URL", "")).strip()
     if url:
-        store = PostgresStore(url)
-        store.ensure_schema()
-        return store
+        try:
+            store = PostgresStore(url)
+            store.ensure_schema()
+            return store
+        except Exception as exc:
+            raise DatabaseError(sanitize_db_error(exc, dsn=url)) from None
     if sqlite_path:
         store = SQLiteStore(sqlite_path)
         store.ensure_schema()

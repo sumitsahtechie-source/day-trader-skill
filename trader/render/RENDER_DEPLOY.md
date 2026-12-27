@@ -7,6 +7,13 @@ This setup runs the unified India NSE (`INR`) + US Equities (`USD`) paper-tradin
 - **Email transport:** Render Free blocks outbound SMTP ports `25`, `465`, and `587`. Configure `RESEND_API_KEY` or `BREVO_API_KEY` (Port 443 HTTPS) rather than SMTP.
 - **15-minute idle spin-down:** Inbound browser hits, Telegram webhooks (`/telegram/webhook`), and optional external cron hits (`POST /api/cron/scan` with `CRON_SECRET`) wake the service cleanly from sleep.
 
+## Persistent Worker & Storage Comparison (Honest Free vs Paid)
+| Option | Hourly Automation & Sleep | Persistent Storage | Cost | Key Tradeoff |
+|---|---|---|---|---|
+| **Render Free Web + Neon Free + External Cron** | Sleeps after 15m idle; external cron wakes `/api/cron/scan` | Neon Free PostgreSQL (`sslmode=require`) | **$0/mo** | Depends on external scheduler & cold-start wake delay |
+| **OCI Always Free VM + Docker Compose** (`trader/india/OCI_DEPLOY.md`) | Always-on worker container (no sleep) | Persistent Docker volume / Neon DB | **$0/mo** | Subject to Oracle Always Free ARM capacity & region limits |
+| **Render Background Worker + Persistent Disk** | Always-on worker loop (no sleep) | Render Managed Disk / Postgres | **Paid ($7+/mo)** | Requires billing upgrade; unnecessary for dev/paper evaluation |
+
 ## Local Run (Web Dashboard + SQLite)
 ```bash
 # Optional: create local SQLite copy migrated non-destructively from existing JSONs

@@ -406,6 +406,7 @@ def broadcast_notice(
     *,
     urlopen_fn=None,
     smtp_cls=None,
+    send_telegram=True,
     send_email=True,
     log_fn=None
 ):
@@ -414,7 +415,7 @@ def broadcast_notice(
     tg_on, tg_token, tg_chat, _ = telegram_settings(cfg)
     em_on, em_cfg = email_settings(cfg)
 
-    if tg_on:
+    if send_telegram and tg_on:
         try:
             send_telegram_message(tg_token, tg_chat, "%s\n\n%s" % (subject, body), urlopen_fn=urlopen_fn)
             out["telegram"] = "sent"
@@ -435,6 +436,119 @@ def broadcast_notice(
                 log_fn("ERROR", str(exc))
 
     return out
+
+
+def dispatch_lifecycle_notice(
+    notice_key,
+    subject,
+    body,
+    cfg,
+    *,
+    read_channels_fn,
+    mark_channel_fn,
+    send_telegram=True,
+    send_email=True,
+    urlopen_fn=None,
+    smtp_cls=None,
+    log_fn=None
+):
+    """Deliver a lifecycle notice with per-channel confirmation tracking and safe retries.
+
+    Never marks a channel as delivered before the provider confirms success.
+    Failed channels are retried on subsequent calls without duplicating channels
+    that already succeeded.
+    """
+    tg_on, tg_token, tg_chat, _ = telegram_settings(cfg)
+    em_on, em_cfg = email_settings(cfg)
+    delivered = dict(read_channels_fn(notice_key) or {})
+    tg_done = bool(delivered.get("telegram"))
+    em_done = bool(delivered.get("email"))
+
+    out = {"telegram": "skipped", "email": "skipped", "errors": [], "status": "skipped"}
+    active_targets = []
+
+    if send_telegram and tg_on:
+        active_targets.append("telegram")
+        if tg_done:
+            out["telegram"] = "already_sent"
+        else:
+            try:
+                send_telegram_message(tg_token, tg_chat, "%s\n\n%s" % (subject, body), urlopen_fn=urlopen_fn)
+                mark_channel_fn(notice_key, "telegram")
+                out["telegram"] = "sent"
+            except NotificationError as exc:
+                out["telegram"] = "failed"
+                out["errors"].append(str(exc))
+                if log_fn:
+                    log_fn("ERROR", str(exc))
+
+    if send_email and em_on:
+        active_targets.append("email")
+        if em_done:
+            out["email"] = "already_sent"
+        else:
+            try:
+                send_email_message(em_cfg, subject, body, smtp_cls=smtp_cls, urlopen_fn=urlopen_fn)
+                mark_channel_fn(notice_key, "email")
+                out["email"] = "sent"
+            except NotificationError as exc:
+                out["email"] = "failed"
+                out["errors"].append(str(exc))
+                if log_fn:
+                    log_fn("ERROR", str(exc))
+
+    if not active_targets:
+        out["status"] = "skipped"
+    elif any(out[c] == "failed" for c in active_targets):
+        out["status"] = "partial" if any(out[c] in ("sent", "already_sent") for c in active_targets) else "failed"
+    elif all(out[c] == "already_sent" for c in active_targets):
+        out["status"] = "already_sent"
+    else:
+        out["status"] = "sent"
+    return out
+
+
+def json_notice_callbacks(json_path, field, lock_fn, read_fn, write_fn, max_entries=200):
+    """Build locked read/mark callbacks for per-channel notice state stored in JSON."""
+
+    def _read(notice_key):
+        def _do():
+            doc = read_fn(json_path, default={}) or {}
+            bucket = doc.get(field)
+            if isinstance(bucket, dict):
+                entry = bucket.get(notice_key)
+                if isinstance(entry, dict):
+                    return {"telegram": bool(entry.get("telegram")), "email": bool(entry.get("email"))}
+            elif isinstance(bucket, list) and notice_key in bucket:
+                return {"telegram": True, "email": True}
+            return {"telegram": False, "email": False}
+
+        return lock_fn(json_path, _do)
+
+    def _mark(notice_key, channel):
+        def _do():
+            doc = read_fn(json_path, default={}) or {}
+            raw_bucket = doc.get(field)
+            if isinstance(raw_bucket, dict):
+                bucket = dict(raw_bucket)
+            elif isinstance(raw_bucket, list):
+                bucket = {str(k): {"telegram": True, "email": True} for k in raw_bucket}
+            else:
+                bucket = {}
+            entry = dict(bucket.get(notice_key) or {})
+            entry[str(channel)] = True
+            bucket.pop(notice_key, None)
+            bucket[notice_key] = entry
+            if len(bucket) > int(max_entries):
+                excess = len(bucket) - int(max_entries)
+                for old_k in list(bucket.keys())[:excess]:
+                    bucket.pop(old_k, None)
+            doc[field] = bucket
+            write_fn(json_path, doc)
+
+        return lock_fn(json_path, _do)
+
+    return _read, _mark
 
 
 def notify_decision_confirmation(outcome_dict, ticket, cfg, *, urlopen_fn=None, smtp_cls=None, log_fn=None):

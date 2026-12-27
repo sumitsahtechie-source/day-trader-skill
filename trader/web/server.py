@@ -9,6 +9,7 @@ import urllib.parse
 from http import cookies
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from trader.common.database import sanitize_db_error
 from trader.web.ui import render_dashboard_html, render_login_html
 
 
@@ -118,7 +119,10 @@ def make_handler(service, auth_cfg):
                     try:
                         db_ok = service.store.healthcheck()
                     except Exception as exc:
-                        return self._send_json(503, {"ok": False, "paper": True, "live_enabled": False, "error": str(exc)})
+                        return self._send_json(
+                            503,
+                            {"ok": False, "paper": True, "live_enabled": False, "error": sanitize_db_error(exc)},
+                        )
                 return self._send_json(200, {
                     "ok": True,
                     "paper": True,
