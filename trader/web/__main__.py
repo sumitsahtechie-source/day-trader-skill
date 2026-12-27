@@ -4,7 +4,7 @@ import argparse
 import os
 import sys
 
-from trader.common.database import DatabaseError, build_store_from_env, migrate_local_json_to_store, redact_dsn
+from trader.common.database import DatabaseError, build_store_from_env, migrate_local_json_to_store, redact_dsn, sanitize_db_error
 from trader.web.server import WebAuthConfig, create_http_server
 from trader.web.service import DualMarketService
 
@@ -38,7 +38,8 @@ def main(argv=None):
                 migrate_local_json_to_store(store, india_base_dir="trader/india", us_base_dir="trader/us", root_trader_dir="trader")
     except Exception as exc:
         safe_dsn = redact_dsn(raw_db_url) if raw_db_url else "sqlite"
-        print("trader.web: database startup check failed (%s): %s" % (safe_dsn, exc), file=sys.stderr)
+        safe_err = sanitize_db_error(exc, dsn=raw_db_url)
+        print("trader.web: database startup check failed (%s): %s" % (safe_dsn, safe_err), file=sys.stderr)
         return 1
 
     service = DualMarketService(store=store)

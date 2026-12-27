@@ -27,7 +27,9 @@ from trader.india.calendar_nse import UTC, ensure_utc, utc_now
 from trader.india.notifier import (
     NotificationError,
     broadcast_notice,
+    dispatch_lifecycle_notice,
     email_settings,
+    json_notice_callbacks,
     send_email_message,
     send_telegram_message,
     telegram_settings,
@@ -946,30 +948,26 @@ def scan_us_once(
 
     if notify and scan_record["status"] == "PROVIDER_OUTAGE":
         o_key = "%s|%s" % (today_et, slot_label or scan_record["scan_id"])
-        claimed = False
+        err_lines = "\n".join("- %s: %s" % (e.get("symbol"), e.get("error")) for e in errors)
         if store is not None:
-            doc = store.get_runtime_state("us:notice_outage_alerts", default={"keys": []}) or {"keys": []}
-            keys = list(doc.get("keys") or [])
-            if o_key not in keys:
-                keys.append(o_key)
-                store.set_runtime_state("us:notice_outage_alerts", {"keys": keys[-200:]})
-                claimed = True
+            read_cb = lambda nk: store.get_notice_channels("us:notice_outage_alerts", nk)
+            mark_cb = lambda nk, ch: store.mark_notice_channel("us:notice_outage_alerts", nk, ch)
         else:
-            nf = paths.state_dir / "notices.json"
-            doc = read_json_safe(nf, default={}) or {}
-            keys = list(doc.get("outage_alerts") or [])
-            if o_key not in keys:
-                keys.append(o_key)
-                doc["outage_alerts"] = keys[-200:]
-                atomic_write_json(nf, doc)
-                claimed = True
-        if claimed:
-            err_lines = "\n".join("- %s: %s" % (e.get("symbol"), e.get("error")) for e in errors)
-            broadcast_notice(
-                "[US OUTAGE] US Market Data Provider Unavailable (%s)" % today_et,
-                "Scan %s failed for all US symbols.\n%s" % (scan_record["scan_id"], err_lines),
-                loaded_cfg, urlopen_fn=notify_urlopen_fn, smtp_cls=smtp_cls,
+            paths.ensure_state_dir()
+            read_cb, mark_cb = json_notice_callbacks(
+                paths.state_dir / "notices.json", "outage_alerts",
+                with_file_lock, read_json_safe, atomic_write_json,
             )
+        dispatch_lifecycle_notice(
+            o_key,
+            "[US OUTAGE] US Market Data Provider Unavailable (%s)" % today_et,
+            "Scan %s failed for all US symbols.\n%s" % (scan_record["scan_id"], err_lines),
+            loaded_cfg,
+            read_channels_fn=read_cb,
+            mark_channel_fn=mark_cb,
+            urlopen_fn=notify_urlopen_fn,
+            smtp_cls=smtp_cls,
+        )
 
     if notify and new_tickets:
         tg_on, tg_token, tg_chat, _ = telegram_settings(loaded_cfg)

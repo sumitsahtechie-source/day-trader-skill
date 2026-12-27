@@ -33,13 +33,15 @@ from trader.india.config import DEFAULT_CONFIG as INDIA_DEFAULT_CONFIG, IndiaPat
 from trader.india.market_data import YahooIndiaProvider
 from trader.india.notifier import (
     broadcast_notice,
+    dispatch_lifecycle_notice,
     dispatch_ticket_notifications,
+    json_notice_callbacks,
     notify_decision_confirmation,
     send_telegram_message,
     telegram_settings,
 )
 from trader.india.telegram_bot import _clear_buttons, _tg_post
-from trader.india.portfolio import atomic_write_json, default_portfolio, load_portfolio, portfolio_summary, read_json_safe
+from trader.india.portfolio import atomic_write_json, default_portfolio, load_portfolio, portfolio_summary, read_json_safe, with_file_lock
 from trader.india.scanner import scan_once as india_scan_once
 from trader.us.paper_runner import (
     DEFAULT_US_CONFIG,
@@ -321,42 +323,52 @@ class DualMarketService(object):
             if notify and rec.get("status") == "PROVIDER_OUTAGE":
                 today_ist = ist_date_str(now)
                 o_key = "%s|%s" % (today_ist, slot_label or rec.get("scan_id"))
-                if self._claim_notice_key("india", "outage_alerts", o_key):
-                    err_lines = "\n".join("- %s: %s" % (e.get("symbol"), e.get("error")) for e in (rec.get("errors") or []))
-                    broadcast_notice(
-                        "[INDIA OUTAGE] NSE Market Data Provider Unavailable (%s)" % today_ist,
-                        "Scan %s failed for all NSE symbols.\n%s" % (rec.get("scan_id"), err_lines),
-                        self.india_cfg, urlopen_fn=self.notify_urlopen_fn, smtp_cls=self.smtp_cls,
-                    )
+                err_lines = "\n".join("- %s: %s" % (e.get("symbol"), e.get("error")) for e in (rec.get("errors") or []))
+                self._dispatch_lifecycle_notice(
+                    "india", "outage_alerts", o_key,
+                    "[INDIA OUTAGE] NSE Market Data Provider Unavailable (%s)" % today_ist,
+                    "Scan %s failed for all NSE symbols.\n%s" % (rec.get("scan_id"), err_lines),
+                    self.india_cfg,
+                )
             return rec
 
-    def _claim_notice_key(self, market, field, key):
-        """Claim a persistent lifecycle notification key so restarts never duplicate alerts."""
-        with self._lock:
+    def _notice_callbacks(self, market, field):
+        """Return persistent per-channel read/mark callbacks for store or local JSON."""
+        if self.store is not None:
             state_key = "%s:notice_%s" % (market, field)
-            if self.store is not None:
-                doc = self.store.get_runtime_state(state_key, default={"keys": []}) or {"keys": []}
-                keys = list(doc.get("keys") or [])
-                if key in keys:
-                    return False
-                keys.append(key)
-                if len(keys) > 200:
-                    keys = keys[-200:]
-                self.store.set_runtime_state(state_key, {"keys": keys})
-                return True
-            base_state = self.india_paths.state_dir if market == "india" else self.us_paths.state_dir
-            base_state.mkdir(parents=True, exist_ok=True)
-            nf = base_state / "notices.json"
-            doc = read_json_safe(nf, default={}) or {}
-            keys = list(doc.get(field) or [])
-            if key in keys:
-                return False
-            keys.append(key)
-            if len(keys) > 200:
-                keys = keys[-200:]
-            doc[field] = keys
-            atomic_write_json(nf, doc)
-            return True
+            return (
+                lambda nkey: self.store.get_notice_channels(state_key, nkey),
+                lambda nkey, ch: self.store.mark_notice_channel(state_key, nkey, ch),
+            )
+        base_state = self.india_paths.state_dir if market == "india" else self.us_paths.state_dir
+        base_state.mkdir(parents=True, exist_ok=True)
+        nf = base_state / "notices.json"
+        return json_notice_callbacks(nf, field, with_file_lock, read_json_safe, atomic_write_json)
+
+    def _dispatch_lifecycle_notice(
+        self,
+        market,
+        field,
+        key,
+        subject,
+        body,
+        cfg,
+        *,
+        send_telegram=True,
+        send_email=True
+    ):
+        """Deliver a lifecycle notice with per-channel confirmation tracking and retry safety."""
+        with self._lock:
+            read_fn, mark_fn = self._notice_callbacks(market, field)
+            return dispatch_lifecycle_notice(
+                key, subject, body, cfg,
+                read_channels_fn=read_fn,
+                mark_channel_fn=mark_fn,
+                send_telegram=send_telegram,
+                send_email=send_email,
+                urlopen_fn=self.notify_urlopen_fn,
+                smtp_cls=self.smtp_cls,
+            )
 
     def recover_stale_tickets(self, *, now_utc=None):
         """Expire stale undecided pending tickets on startup/recovery across India & US."""
@@ -404,11 +416,9 @@ class DualMarketService(object):
         return expired
 
     def send_startup_notice(self, *, now_utc=None):
-        """Send once-per-UTC-day startup notification over configured Telegram & Email."""
+        """Send once-per-UTC-day startup notification with per-channel confirmation."""
         now = ensure_utc(now_utc) if now_utc is not None else utc_now()
         today_utc = now.date().isoformat()
-        if not self._claim_notice_key("dual", "startup_dates", today_utc):
-            return {"status": "already_sent"}
         snap = self.dashboard_snapshot(now_utc=now)
         ind_s, us_s = snap["india"]["summary"], snap["us"]["summary"]
         body = "\n".join([
@@ -417,7 +427,11 @@ class DualMarketService(object):
             "US Equity: Cash USD %.2f | Realized USD %+.2f | Open=%d" % (us_s["cash"], us_s["realized_pnl"], us_s["open_positions_count"]),
             "Mode: PAPER / SIMULATED ONLY (Live trading permanently disabled)",
         ])
-        return broadcast_notice("[STARTUP] Dual-Market Paper Trader Active (%s)" % today_utc, body, self.india_cfg, urlopen_fn=self.notify_urlopen_fn, smtp_cls=self.smtp_cls)
+        return self._dispatch_lifecycle_notice(
+            "dual", "startup_dates", today_utc,
+            "[STARTUP] Dual-Market Paper Trader Active (%s)" % today_utc,
+            body, self.india_cfg,
+        )
 
     def manual_scan(self, market, *, allow_closed=True, notify=True, now_utc=None):
         now = ensure_utc(now_utc) if now_utc is not None else utc_now()
@@ -466,15 +480,18 @@ class DualMarketService(object):
                     today_ist = ist_dt.date().isoformat()
                     t_ok, _ = is_trading_day(ist_dt.date(), extra_holidays=self.india_cfg.get("extra_holidays"))
                     if notify and t_ok and ist_dt.time() >= NSE_CLOSE:
-                        if self._claim_notice_key("india", "eod_summary_dates", today_ist):
-                            ind_sum = self.dashboard_snapshot(now_utc=now)["india"]["summary"]
-                            body = "\n".join([
-                                "India NSE Closed (%s)" % today_ist,
-                                "Cash: INR %.2f | Exposure: INR %.2f | Equity: INR %.2f" % (ind_sum["cash"], ind_sum["current_exposure"], ind_sum["total_equity"]),
-                                "Net Realized PnL: INR %+.2f | Charges: INR %.2f | Open Positions: %d" % (ind_sum["net_realized_pnl"], ind_sum["total_charges_inr"], ind_sum["open_positions_count"]),
-                                "Mode: PAPER / SIMULATED ONLY",
-                            ])
-                            broadcast_notice("[EOD SUMMARY] NSE Paper Trading Closed (%s)" % today_ist, body, self.india_cfg, urlopen_fn=self.notify_urlopen_fn, smtp_cls=self.smtp_cls)
+                        ind_sum = self.dashboard_snapshot(now_utc=now)["india"]["summary"]
+                        body = "\n".join([
+                            "India NSE Closed (%s)" % today_ist,
+                            "Cash: INR %.2f | Exposure: INR %.2f | Equity: INR %.2f" % (ind_sum["cash"], ind_sum["current_exposure"], ind_sum["total_equity"]),
+                            "Net Realized PnL: INR %+.2f | Charges: INR %.2f | Open Positions: %d" % (ind_sum["net_realized_pnl"], ind_sum["total_charges_inr"], ind_sum["open_positions_count"]),
+                            "Mode: PAPER / SIMULATED ONLY",
+                        ])
+                        self._dispatch_lifecycle_notice(
+                            "india", "eod_summary_dates", today_ist,
+                            "[EOD SUMMARY] NSE Paper Trading Closed (%s)" % today_ist,
+                            body, self.india_cfg,
+                        )
                     out["india"] = {"status": "MARKET_CLOSED", "reason": why}
             else:
                 out["india"] = {"status": "PAUSED"}
@@ -496,15 +513,18 @@ class DualMarketService(object):
                     today_et = et_dt.date().isoformat()
                     us_t_ok, _ = is_us_trading_day(et_dt.date(), extra_holidays=self.us_cfg.get("extra_holidays"))
                     if notify and us_t_ok and et_dt.time() >= us_close_time_for_date(et_dt.date()):
-                        if self._claim_notice_key("us", "eod_summary_dates", today_et):
-                            us_sum = self.dashboard_snapshot(now_utc=now)["us"]["summary"]
-                            body = "\n".join([
-                                "US Equities Closed (%s)" % today_et,
-                                "Cash: USD %.2f | Exposure: USD %.2f | Equity: USD %.2f" % (us_sum["cash"], us_sum["current_exposure"], us_sum["total_equity"]),
-                                "Realized PnL: USD %+.2f | Unrealized: USD %+.2f | Open Positions: %d" % (us_sum["realized_pnl"], us_sum["unrealized_pnl"], us_sum["open_positions_count"]),
-                                "Mode: PAPER / SIMULATED ONLY",
-                            ])
-                            broadcast_notice("[US EOD SUMMARY] US Paper Trading Closed (%s)" % today_et, body, self.us_cfg, urlopen_fn=self.notify_urlopen_fn, smtp_cls=self.smtp_cls)
+                        us_sum = self.dashboard_snapshot(now_utc=now)["us"]["summary"]
+                        body = "\n".join([
+                            "US Equities Closed (%s)" % today_et,
+                            "Cash: USD %.2f | Exposure: USD %.2f | Equity: USD %.2f" % (us_sum["cash"], us_sum["current_exposure"], us_sum["total_equity"]),
+                            "Realized PnL: USD %+.2f | Unrealized: USD %+.2f | Open Positions: %d" % (us_sum["realized_pnl"], us_sum["unrealized_pnl"], us_sum["open_positions_count"]),
+                            "Mode: PAPER / SIMULATED ONLY",
+                        ])
+                        self._dispatch_lifecycle_notice(
+                            "us", "eod_summary_dates", today_et,
+                            "[US EOD SUMMARY] US Paper Trading Closed (%s)" % today_et,
+                            body, self.us_cfg,
+                        )
                     out["us"] = {"status": "MARKET_CLOSED", "reason": why_us}
             else:
                 out["us"] = {"status": "PAUSED"}

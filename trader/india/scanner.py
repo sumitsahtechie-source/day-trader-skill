@@ -10,7 +10,13 @@ from pathlib import Path
 from trader.india.ai_reviewer import review_signal
 from trader.india.analyst import analyze_symbol
 from trader.india.approval import create_ticket, prompt_for_tickets
-from trader.india.notifier import broadcast_notice, dispatch_ticket_notifications, format_open_positions_update
+from trader.india.notifier import (
+    broadcast_notice,
+    dispatch_lifecycle_notice,
+    dispatch_ticket_notifications,
+    format_open_positions_update,
+    json_notice_callbacks,
+)
 from trader.india.telegram_bot import _load_tg_state, is_scanner_paused, poll_once as tg_poll_once
 from trader.india.calendar_nse import (
     NSE_CLOSE,
@@ -323,48 +329,55 @@ def scan_once(
         if portfolio.get("positions") and (loaded_cfg.get("notifications") or {}).get("position_updates_notify", True):
             pos_txt = format_open_positions_update(portfolio, latest_prices, signals, now_utc=now)
             pos_key = "%s|%s" % (today_ist, slot_label or scan_record["scan_id"])
-            if pos_txt and _claim_notice_key(paths, "position_notice_slots", pos_key):
-                broadcast_notice(
+            if pos_txt:
+                _dispatch_india_notice(
+                    paths, "position_notice_slots", pos_key,
                     "[POSITION UPDATE] NSE Open Paper Positions (%s)" % today_ist,
-                    pos_txt,
-                    loaded_cfg,
-                    urlopen_fn=notify_urlopen_fn,
-                    smtp_cls=smtp_cls,
-                    send_email=False,
-                    log_fn=log_cb,
+                    pos_txt, loaded_cfg,
+                    urlopen_fn=notify_urlopen_fn, smtp_cls=smtp_cls, send_email=False, log_fn=log_cb,
                 )
         if scan_status == "PROVIDER_OUTAGE" and (loaded_cfg.get("notifications") or {}).get("outage_notify", True):
             outage_key = "%s|%s" % (today_ist, slot_label or scan_record["scan_id"])
-            if _claim_notice_key(paths, "notified_outages", outage_key):
-                err_lines = "\n".join("- %s: %s" % (e["symbol"], e["error"]) for e in errors)
-                broadcast_notice(
-                    "[OUTAGE] NSE Market Data Provider Unavailable (%s)" % today_ist,
-                    "Scan %s failed for all watchlist symbols.\n%s" % (scan_record["scan_id"], err_lines),
-                    loaded_cfg,
-                    urlopen_fn=notify_urlopen_fn,
-                    smtp_cls=smtp_cls,
-                    log_fn=log_cb,
-                )
+            err_lines = "\n".join("- %s: %s" % (e["symbol"], e["error"]) for e in errors)
+            _dispatch_india_notice(
+                paths, "notified_outages", outage_key,
+                "[OUTAGE] NSE Market Data Provider Unavailable (%s)" % today_ist,
+                "Scan %s failed for all watchlist symbols.\n%s" % (scan_record["scan_id"], err_lines),
+                loaded_cfg,
+                urlopen_fn=notify_urlopen_fn, smtp_cls=smtp_cls, log_fn=log_cb,
+            )
 
     return scan_record
 
 
-def _claim_notice_key(paths, field, key):
-    """Idempotently claim a lifecycle notification key so restarts never duplicate notices."""
-    claimed = [False]
-
-    def _update():
-        st = _load_tg_state(paths)
-        items = st.setdefault(field, [])
-        if key not in items:
-            items.append(key)
-            if len(items) > 200:
-                st[field] = items[-200:]
-            atomic_write_json(paths.telegram_state_path, st)
-            claimed[0] = True
-
-    with_file_lock(paths.telegram_state_path, _update)
-    return claimed[0]
+def _dispatch_india_notice(
+    paths,
+    field,
+    key,
+    subject,
+    body,
+    cfg,
+    *,
+    urlopen_fn=None,
+    smtp_cls=None,
+    send_email=True,
+    log_fn=None
+):
+    """Send an India scanner lifecycle notice marking each channel only after confirmed delivery."""
+    read_cb, mark_cb = json_notice_callbacks(
+        paths.telegram_state_path, field, with_file_lock,
+        lambda p, default=None: _load_tg_state(paths),
+        atomic_write_json,
+    )
+    return dispatch_lifecycle_notice(
+        key, subject, body, cfg,
+        read_channels_fn=read_cb,
+        mark_channel_fn=mark_cb,
+        send_email=send_email,
+        urlopen_fn=urlopen_fn,
+        smtp_cls=smtp_cls,
+        log_fn=log_fn,
+    )
 
 
 def format_scan_summary(scan_record):
@@ -731,15 +744,12 @@ def run_scheduler(
                 summary_txt = format_portfolio_status(paths, cfg=loaded_cfg, now_utc=now)
                 out_fn(summary_txt)
                 if notify_on and notif_cfg.get("eod_summary_notify", True):
-                    if _claim_notice_key(paths, "eod_summary_dates", today_ist):
-                        broadcast_notice(
-                            "[EOD SUMMARY] NSE Paper Trading Closed (%s)" % today_ist,
-                            summary_txt,
-                            loaded_cfg,
-                            urlopen_fn=notify_urlopen_fn,
-                            smtp_cls=smtp_cls,
-                            log_fn=_log_cb,
-                        )
+                    _dispatch_india_notice(
+                        paths, "eod_summary_dates", today_ist,
+                        "[EOD SUMMARY] NSE Paper Trading Closed (%s)" % today_ist,
+                        summary_txt, loaded_cfg,
+                        urlopen_fn=notify_urlopen_fn, smtp_cls=smtp_cls, log_fn=_log_cb,
+                    )
                 if not cloud or (max_cycles is not None and cycles_done >= max_cycles):
                     _write_status(paths, False, now, note="Session ended at 15:30 IST")
                     break
@@ -771,17 +781,14 @@ def run_scheduler(
 
             # Inside 09:15 - 15:30 IST trading hours
             if notify_on and notif_cfg.get("startup_notify", True) and not started_notice_sent:
-                if _claim_notice_key(paths, "startup_dates", today_ist):
-                    broadcast_notice(
-                        "[STARTUP] NSE Cloud Paper Scanner Active (%s)" % today_ist,
-                        format_portfolio_status(paths, cfg=loaded_cfg, now_utc=now),
-                        loaded_cfg,
-                        urlopen_fn=notify_urlopen_fn,
-                        smtp_cls=smtp_cls,
-                        send_email=False,
-                        log_fn=_log_cb,
-                    )
-                elif notif_cfg.get("lifecycle_notify", True):
+                st_res = _dispatch_india_notice(
+                    paths, "startup_dates", today_ist,
+                    "[STARTUP] NSE Cloud Paper Scanner Active (%s)" % today_ist,
+                    format_portfolio_status(paths, cfg=loaded_cfg, now_utc=now),
+                    loaded_cfg,
+                    urlopen_fn=notify_urlopen_fn, smtp_cls=smtp_cls, send_email=False, log_fn=_log_cb,
+                )
+                if st_res.get("status") == "already_sent" and notif_cfg.get("lifecycle_notify", True):
                     broadcast_notice(
                         "[RESTARTED] NSE Cloud Paper Scanner Restarted (%s)" % today_ist,
                         "PID %d recovered at %s.\n\n%s" % (

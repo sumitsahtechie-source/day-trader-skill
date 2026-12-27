@@ -619,6 +619,192 @@ class DualMarketWebAndRenderTests(unittest.TestCase):
         self.assertNotIn("SuperSecret99", err_buf.getvalue())
         self.assertIn("[REDACTED]", err_buf.getvalue())
 
+    def test_notification_retry_reliability_per_channel_and_across_restarts(self):
+        from trader.india.scanner import scan_once as india_scan_once
+
+        store = SQLiteStore(self.root / "retry_notices.db")
+        ind_p = IndiaPaths(self.root / "ind_r")
+        us_p = USPaths(self.root / "us_r")
+        ind_p.ensure_state_dir()
+        us_p.ensure_state_dir()
+
+        tg_calls = []
+        em_calls = []
+        mode = {"tg_ok": False, "em_ok": False}
+
+        def flaky_urlopen(req, timeout=15):
+            url = req.full_url if hasattr(req, "full_url") else str(req)
+            body = json.loads(req.data.decode("utf-8")) if getattr(req, "data", None) else {}
+            if "api.resend.com" in url or "api.brevo.com" in url:
+                if not mode["em_ok"]:
+                    raise urllib.error.HTTPError(url, 502, "Bad Gateway", {}, None)
+                em_calls.append(body)
+                return _FakeHTTPResponse({"id": "em-%d" % len(em_calls)})
+            if not mode["tg_ok"]:
+                raise urllib.error.HTTPError(url, 503, "Telegram Down", {}, None)
+            tg_calls.append(body)
+            return _FakeHTTPResponse({"ok": True, "result": {"message_id": len(tg_calls)}})
+
+        svc1 = DualMarketService(
+            store=store, india_paths=ind_p, us_paths=us_p,
+            india_provider=OfflineIndiaProvider(self.ind_fx),
+            us_provider=OfflineUSProvider(self.us_fx),
+            notify_urlopen_fn=flaky_urlopen,
+        )
+
+        # Attempt 1: Both Telegram and Email fail -> NEITHER marked delivered
+        now_eod = parse_now("2026-12-07 15:40")
+        svc1.cron_tick(now_utc=now_eod, notify=True)
+        self.assertEqual(len(tg_calls), 0)
+        self.assertEqual(len(em_calls), 0)
+        self.assertEqual(store.get_notice_channels("india:notice_eod_summary_dates", "2026-12-07"), {"telegram": False, "email": False})
+
+        # Attempt 2 (after restart): Telegram succeeds, Email still fails -> only Telegram marked
+        mode["tg_ok"] = True
+        svc2 = DualMarketService(
+            store=store, india_paths=ind_p, us_paths=us_p,
+            india_provider=OfflineIndiaProvider(self.ind_fx),
+            us_provider=OfflineUSProvider(self.us_fx),
+            notify_urlopen_fn=flaky_urlopen,
+        )
+        svc2.cron_tick(now_utc=now_eod, notify=True)
+        self.assertEqual(len(tg_calls), 1)
+        self.assertEqual(len(em_calls), 0)
+        self.assertEqual(store.get_notice_channels("india:notice_eod_summary_dates", "2026-12-07"), {"telegram": True, "email": False})
+
+        # Attempt 3 (after another restart): Email recovers -> Email sent, Telegram NOT duplicated!
+        mode["em_ok"] = True
+        svc3 = DualMarketService(
+            store=store, india_paths=ind_p, us_paths=us_p,
+            india_provider=OfflineIndiaProvider(self.ind_fx),
+            us_provider=OfflineUSProvider(self.us_fx),
+            notify_urlopen_fn=flaky_urlopen,
+        )
+        svc3.cron_tick(now_utc=now_eod, notify=True)
+        self.assertEqual(len(tg_calls), 1)
+        self.assertEqual(len(em_calls), 1)
+        self.assertEqual(store.get_notice_channels("india:notice_eod_summary_dates", "2026-12-07"), {"telegram": True, "email": True})
+
+        # Attempt 4: Both confirmed -> zero duplicate notifications
+        svc3.cron_tick(now_utc=now_eod, notify=True)
+        self.assertEqual(len(tg_calls), 1)
+        self.assertEqual(len(em_calls), 1)
+
+        # Startup notice follows the exact same partial-failure retry contract
+        mode["tg_ok"] = True
+        mode["em_ok"] = False
+        r_part = svc3.send_startup_notice(now_utc=now_eod)
+        self.assertEqual(r_part["telegram"], "sent")
+        self.assertEqual(r_part["email"], "failed")
+        self.assertEqual(r_part["status"], "partial")
+        mode["em_ok"] = True
+        r_fin = svc3.send_startup_notice(now_utc=now_eod)
+        self.assertEqual(r_fin["telegram"], "already_sent")
+        self.assertEqual(r_fin["email"], "sent")
+        self.assertEqual(r_fin["status"], "sent")
+        r_dup = svc3.send_startup_notice(now_utc=now_eod)
+        self.assertEqual(r_dup["status"], "already_sent")
+
+        # JSON-backed India outage retries failed email without duplicating telegram
+        class _FailAll(object):
+            name = "failing_nse"
+
+            def fetch_hourly_candles(self, symbol, lookback_days=30, now_utc=None, extra_holidays=None):
+                return {"symbol": symbol, "ok": False, "provider": "failing_nse", "error": "down", "candles": []}
+
+        ind_json_p = IndiaPaths(self.root / "ind_json_retry")
+        ind_json_p.ensure_state_dir()
+        ind_json_p.config_path.write_text(json.dumps(INDIA_DEFAULT_CONFIG), encoding="utf-8")
+        tg_before, em_before = len(tg_calls), len(em_calls)
+        mode["tg_ok"], mode["em_ok"] = True, False
+        india_scan_once(ind_json_p, _FailAll(), cfg=INDIA_DEFAULT_CONFIG, now_utc=parse_now("2026-12-07 10:20"), slot_label="2026-12-07 10:15", manual=True, notify=True, notify_urlopen_fn=flaky_urlopen)
+        self.assertEqual(len(tg_calls) - tg_before, 1)
+        self.assertEqual(len(em_calls) - em_before, 0)
+        mode["em_ok"] = True
+        india_scan_once(ind_json_p, _FailAll(), cfg=INDIA_DEFAULT_CONFIG, now_utc=parse_now("2026-12-07 10:25"), slot_label="2026-12-07 10:15", manual=True, notify=True, notify_urlopen_fn=flaky_urlopen)
+        self.assertEqual(len(tg_calls) - tg_before, 1)
+        self.assertEqual(len(em_calls) - em_before, 1)
+
+    def test_database_exception_secret_redaction(self):
+        from trader.common.database import sanitize_db_error
+        import trader.web.__main__ as web_main
+
+        raw_dsn = "postgresql://neonuser:TopSecretPass%4099@ep-cool-123.aws.neon.tech:5432/paperdb?sslmode=require&token=TokVal123"
+        leak_msg = (
+            "connection to server failed for %s ; "
+            "libpq detail: user=neonuser password='TopSecretPass@99' sslpassword=\"KeySecret9\" api_key=ApiKey77"
+            % raw_dsn
+        )
+
+        # 1. sanitize_db_error & redact_dsn scrub every credential variant
+        cleaned = sanitize_db_error(leak_msg, dsn=raw_dsn)
+        for secret in ("TopSecretPass@99", "TopSecretPass%4099", "TokVal123", "KeySecret9", "ApiKey77", "neonuser"):
+            self.assertNotIn(secret, cleaned)
+        self.assertIn("[REDACTED]", cleaned)
+
+        # 2. PostgresStore._connect & _run_tx sanitize raised exceptions and drop raw __context__
+        def leaky_connect(_dsn):
+            raise RuntimeError(leak_msg)
+
+        pg_conn_err = PostgresStore(raw_dsn, conn_factory=leaky_connect, connect_retries=0)
+        with self.assertRaises(DatabaseError) as ctx_conn:
+            pg_conn_err.healthcheck()
+        msg_conn = str(ctx_conn.exception)
+        for secret in ("TopSecretPass@99", "TopSecretPass%4099", "TokVal123", "KeySecret9", "ApiKey77", "neonuser"):
+            self.assertNotIn(secret, msg_conn)
+        self.assertIsNone(ctx_conn.exception.__cause__)
+
+        def leaky_cursor_factory(_dsn):
+            c = _FakePgConn()
+            def bad_cur():
+                raise RuntimeError("query error on " + leak_msg)
+            c.cursor = bad_cur
+            return c
+
+        pg_tx_err = PostgresStore(raw_dsn, conn_factory=leaky_cursor_factory)
+        with self.assertRaises(DatabaseError) as ctx_tx:
+            pg_tx_err.load_portfolio("india")
+        for secret in ("TopSecretPass@99", "TopSecretPass%4099", "TokVal123", "KeySecret9", "ApiKey77", "neonuser"):
+            self.assertNotIn(secret, str(ctx_tx.exception))
+
+        # 3. CLI startup failure redacts credential-laden exception messages in stderr
+        err_buf = io.StringIO()
+        with mock.patch.dict(os.environ, {"RENDER": "true", "DATABASE_URL": raw_dsn}, clear=False):
+            with mock.patch.object(web_main, "build_store_from_env", side_effect=RuntimeError(leak_msg)):
+                with mock.patch("sys.stderr", err_buf):
+                    rc = web_main.main([])
+        self.assertEqual(rc, 1)
+        for secret in ("TopSecretPass@99", "TopSecretPass%4099", "TokVal123", "KeySecret9", "ApiKey77", "neonuser"):
+            self.assertNotIn(secret, err_buf.getvalue())
+
+        # 4. /healthz 503 response sanitizes exception text
+        class _BadHealthStore(SQLiteStore):
+            def healthcheck(self):
+                raise RuntimeError(leak_msg)
+
+        svc = DualMarketService(
+            store=_BadHealthStore(self.root / "bad_hc.db"),
+            india_paths=self.ind_paths, us_paths=self.us_paths,
+            india_provider=OfflineIndiaProvider(self.ind_fx),
+            us_provider=OfflineUSProvider(self.us_fx),
+        )
+        srv = create_http_server(svc, WebAuthConfig(dashboard_password="pw"), host="127.0.0.1", port=0)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            port = srv.server_address[1]
+            with self.assertRaises(urllib.error.HTTPError) as http_ctx:
+                urllib.request.urlopen("http://127.0.0.1:%d/healthz" % port, timeout=5)
+            self.assertEqual(http_ctx.exception.code, 503)
+            body = http_ctx.exception.read().decode("utf-8")
+            http_ctx.exception.close()
+            for secret in ("TopSecretPass@99", "TopSecretPass%4099", "TokVal123", "KeySecret9", "ApiKey77", "neonuser"):
+                self.assertNotIn(secret, body)
+            self.assertIn("[REDACTED]", body)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()
