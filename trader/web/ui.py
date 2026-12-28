@@ -85,6 +85,59 @@ def render_dashboard_html(snapshot, *, message=""):
             )
         return "".join(out)
 
+    def _data_status_box(mkt):
+        ds = mkt.get("data_status") or {}
+        prov = _esc(ds.get("provider") or "unknown")
+        st = _esc(ds.get("status") or "NO_SCAN_YET")
+        delayed_lbl = "DELAYED FEED" if ds.get("delayed") else "OFFLINE / TEST"
+        last_ts = _esc(ds.get("last_scan_at") or "None")
+        note = _esc(ds.get("feed_note") or "")
+        errs = int(ds.get("error_count") or 0)
+        return (
+            '<div class="feed-meta">'
+            '<span>Data: <strong>%s</strong> <span class="badge">%s</span> <span class="badge">%s</span></span>'
+            '<div class="muted small">Last scan: %s | Errors: %d</div>'
+            '<div class="muted small">%s</div>'
+            '</div>'
+            % (prov, st, delayed_lbl, last_ts, errs, note)
+        )
+
+    def _signals_rows(signals, ccy):
+        if not signals:
+            return '<tr><td colspan="5" class="muted">No signals scanned today.</td></tr>'
+        out = []
+        for s in reversed(signals):
+            fresh = (s.get("data_freshness") or {}).get("status", "?")
+            entry = ("%s %.2f" % (_esc(ccy), float(s["entry"]))) if s.get("entry") is not None else "-"
+            out.append(
+                "<tr><td>%s</td><td>%s</td><td>%s</td><td>%s</td><td>%s</td></tr>"
+                % (
+                    _esc(s.get("symbol", "")),
+                    _esc(s.get("action", "NO TRADE")),
+                    entry,
+                    _esc(fresh),
+                    _esc(s.get("risk_status", "N/A")),
+                )
+            )
+        return "".join(out)
+
+    def _scans_rows(scans, ts_key):
+        if not scans:
+            return '<tr><td colspan="4" class="muted">No scans recorded yet.</td></tr>'
+        out = []
+        for sc in reversed(scans):
+            out.append(
+                "<tr><td>%s</td><td>%s</td><td>%s (%s)</td><td>%d</td></tr>"
+                % (
+                    _esc(sc.get("scan_id", "")),
+                    _esc(sc.get(ts_key, "")),
+                    _esc(sc.get("status", "")),
+                    _esc(sc.get("provider", "-")),
+                    len(sc.get("errors") or []),
+                )
+            )
+        return "".join(out)
+
     return """<!doctype html>
 <html lang="en">
 <head>
@@ -94,6 +147,7 @@ def render_dashboard_html(snapshot, *, message=""):
 body{font-family:system-ui,-apple-system,sans-serif;background:#0d1117;color:#e6edf3;margin:0;padding:16px}
 .wrap{max-width:1040px;margin:0 auto}
 .topbar{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;padding:12px 16px;background:#161b22;border:1px solid #30363d;border-radius:12px;margin-bottom:16px}
+.topbar-right{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
 .pill{background:#1f6feb22;border:1px solid #1f6feb;color:#79c0ff;padding:4px 10px;border-radius:999px;font-size:.78rem;font-weight:600}
 .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:16px;margin-bottom:16px}
 .card{background:#161b22;border:1px solid #30363d;border-radius:12px;padding:16px}
@@ -102,20 +156,25 @@ h2{font-size:1.05rem;margin:0 0 8px} h3{font-size:.95rem;margin:14px 0 8px}
 .actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}
 .btn{padding:8px 12px;border:0;border-radius:8px;color:#fff;font-weight:600;cursor:pointer;font-size:.85rem}
 .scan{background:#1f6feb} .yes{background:#238636} .no{background:#da3633} .pause{background:#6e7681}
-.ticket{background:#0d1117;border:1px solid #30363d;border-radius:8px;padding:10px;margin-bottom:8px}
+.ticket,.feed-meta{background:#0d1117;border:1px solid #30363d;border-radius:8px;padding:10px;margin:8px 0}
 .muted{color:#8b949e} .small{font-size:.78rem} .badge{background:#30363d;padding:2px 6px;border-radius:4px;font-size:.72rem}
 .banner{background:#12261e;border:1px solid #238636;color:#7ee787;padding:10px 14px;border-radius:8px;margin-bottom:14px}
+.tbl-wrap{overflow-x:auto}
 table{width:100%%;border-collapse:collapse;font-size:.83rem} th,td{text-align:left;padding:6px;border-bottom:1px solid #21262d}
 </style></head><body><div class="wrap">
 <div class="topbar">
   <div><strong>Dual-Market Paper Trader</strong><div class="muted small">Store: %s | Updated: %s</div></div>
-  <div class="pill">PAPER / SIMULATED ONLY (LIVE DISABLED)</div>
+  <div class="topbar-right">
+    <div class="pill">PAPER / SIMULATED ONLY (LIVE DISABLED)</div>
+    <form method="post" action="/logout"><button class="btn pause" type="submit">Sign Out</button></form>
+  </div>
 </div>
 %s
 <div class="grid">
   <div class="card">
     <h2>India NSE (INR)</h2>
     <div class="muted small">%s | %s | Paused=%s</div>
+    %s
     <div class="stat"><span>Initial Capital</span><span>INR %.2f</span></div>
     <div class="stat"><span>Available Cash</span><span>INR %.2f</span></div>
     <div class="stat"><span>Total Equity</span><span>INR %.2f</span></div>
@@ -127,10 +186,15 @@ table{width:100%%;border-collapse:collapse;font-size:.83rem} th,td{text-align:le
     </div>
     <h3>Pending India Tickets</h3>
     %s
+    <h3>Today's India Signals</h3>
+    <div class="tbl-wrap"><table><tr><th>Symbol</th><th>Action</th><th>Entry</th><th>Data</th><th>Risk</th></tr>%s</table></div>
+    <h3>Recent India Scans</h3>
+    <div class="tbl-wrap"><table><tr><th>Scan</th><th>Time (IST)</th><th>Status</th><th>Err</th></tr>%s</table></div>
   </div>
   <div class="card">
     <h2>US Equities (USD)</h2>
     <div class="muted small">%s | %s | Paused=%s</div>
+    %s
     <div class="stat"><span>Initial Capital</span><span>USD %.2f</span></div>
     <div class="stat"><span>Available Cash</span><span>USD %.2f</span></div>
     <div class="stat"><span>Total Equity</span><span>USD %.2f</span></div>
@@ -142,26 +206,36 @@ table{width:100%%;border-collapse:collapse;font-size:.83rem} th,td{text-align:le
     </div>
     <h3>Pending US Tickets</h3>
     %s
+    <h3>Today's US Signals</h3>
+    <div class="tbl-wrap"><table><tr><th>Symbol</th><th>Action</th><th>Entry</th><th>Data</th><th>Risk</th></tr>%s</table></div>
+    <h3>Recent US Scans</h3>
+    <div class="tbl-wrap"><table><tr><th>Scan</th><th>Time (ET)</th><th>Status</th><th>Err</th></tr>%s</table></div>
   </div>
 </div>
 <div class="grid">
-  <div class="card"><h3>India Trade History (Simulated)</h3><table><tr><th>ID</th><th>Order</th><th>Qty</th><th>Price</th><th>Status</th></tr>%s</table></div>
-  <div class="card"><h3>US Trade History (Simulated)</h3><table><tr><th>ID</th><th>Order</th><th>Qty</th><th>Price</th><th>Status</th></tr>%s</table></div>
+  <div class="card"><h3>India Trade History (Simulated)</h3><div class="tbl-wrap"><table><tr><th>ID</th><th>Order</th><th>Qty</th><th>Price</th><th>Status</th></tr>%s</table></div></div>
+  <div class="card"><h3>US Trade History (Simulated)</h3><div class="tbl-wrap"><table><tr><th>ID</th><th>Order</th><th>Qty</th><th>Price</th><th>Status</th></tr>%s</table></div></div>
 </div>
 </div></body></html>""" % (
         _esc(snapshot["storage_backend"]),
         _esc(snapshot["generated_at_utc"]),
         msg_html,
         _esc(ind["clock_ist"]), _esc(ind["market_status"]), _esc(ind["paused"]),
+        _data_status_box(ind),
         isum["initial_capital"], isum["cash"], isum["total_equity"], isum["net_realized_pnl"], isum["total_charges_inr"],
         isum["daily_risk_used_inr"], isum["daily_risk_limit_inr"],
         "false" if ind["paused"] else "true", "Resume" if ind["paused"] else "Pause",
         _ticket_cards("india", ind["pending_tickets"], "INR"),
+        _signals_rows(ind.get("recent_signals", []), "INR"),
+        _scans_rows(ind.get("recent_scans", []), "timestamp_ist"),
         _esc(us["clock_et"]), _esc(us["market_status"]), _esc(us["paused"]),
+        _data_status_box(us),
         usum["initial_capital"], usum["cash"], usum["total_equity"], usum["realized_pnl"], usum["unrealized_pnl"],
         usum["daily_risk_used_usd"], usum["daily_risk_limit_usd"],
         "false" if us["paused"] else "true", "Resume" if us["paused"] else "Pause",
         _ticket_cards("us", us["pending_tickets"], "USD"),
+        _signals_rows(us.get("recent_signals", []), "USD"),
+        _scans_rows(us.get("recent_scans", []), "timestamp_et"),
         _history_rows(ind["trade_history"], "INR"),
         _history_rows(us["trade_history"], "USD"),
     )

@@ -360,12 +360,42 @@ To run automated hourly NSE paper scanning when your Mac is off:
    ```
 3. Trade alerts arrive on **Telegram** (with `APPROVE YES` / `REJECT NO` inline buttons verified strictly against your chat ID and user ID, plus mobile commands `/start`, `/status`, `/portfolio`, `/signals`, `/history`, `/pause`, `/resume`) and **Email**. Advisory AI (disabled until an API key is set) never alters trade prices, risk, or approvals.
 
-### 10. Paper-only guarantee
+### 10. Dual-Market Web Dashboard, US Equities & Render + Neon Deployment
 
-`trader/india/` permanently disables live trading (`paper: true`,
-`live_enabled: false`, `allow_margin: false`, `allow_options: false`,
-`allow_short: false`, `manual_approval_required: true`). Any attempt to enable
-live execution raises `IndiaConfigError` and is blocked.
+The repository also includes a unified mobile-friendly dual-market web UI
+(`trader/web/`) supporting both **India NSE (`INR`)** and **US Equities (`USD`)**
+in strict paper mode (`paper: true`, `live_enabled: false`):
+
+- **Shared persistence ([trader/common/database.py](trader/common/database.py))**:
+  Neon-compatible PostgreSQL (`DATABASE_URL` with `sslmode=require`) and local
+  SQLite (`--sqlite`), with independent `india` (`INR`) and `us` (`USD`)
+  portfolios, single-use approvals, duplicate scan-slot constraints, and
+  additive `migrate_local_json_to_store(...)` JSON import.
+- **US Equities 1-hour runner ([trader/us/paper_runner.py](trader/us/paper_runner.py))**:
+  NYSE/NASDAQ calendar with DST and half-day support, completed 1h candle
+  validation, USD risk/position limits, short selling disabled, and single-use
+  `trader.common.paper_engine.execute` execution.
+- **Authenticated Dashboard (`python3 -m trader.web`)**: `POST /login` /
+  `POST /logout`, HMAC session cookies, `/healthz`, separate India (`INR`) and
+  US (`USD`) views (balances, delayed/offline data-source status, today's
+  signals, recent scans, pending tickets, trade histories), manual scan
+  controls, fail-closed `TELEGRAM_WEBHOOK_SECRET` webhook handling, and
+  port-443 HTTPS email via Resend/Brevo.
+- **Render Free + Neon Free guide**: See
+  [trader/render/RENDER_DEPLOY.md](trader/render/RENDER_DEPLOY.md) and
+  [trader/render/render.yaml](trader/render/render.yaml) (kept separate from the
+  OCI Always Free VM guide in [trader/india/OCI_DEPLOY.md](trader/india/OCI_DEPLOY.md)).
+  On Render Free (15m idle spin-down, ephemeral disk), use manual dashboard
+  scans or an explicit authenticated cron trigger (`POST /api/cron/scan`) rather
+  than relying on continuous background loops.
+
+### 11. Paper-only guarantee
+
+Both `trader/india/` and `trader/us/` (`trader/web/`) permanently disable live
+trading (`paper: true`, `live_enabled: false`, `allow_margin: false`,
+`allow_options: false`, `allow_short: false`, `manual_approval_required: true`).
+Any attempt to enable live execution raises `IndiaConfigError`, `USConfigError`,
+or `PaperExecutionError` and is blocked.
 
 ## Files
 
@@ -381,16 +411,21 @@ trader-broker/      SKILL.md, ticket.py
 trader-alerts/      SKILL.md, alerts.py, alerts.example.json
 trader-analyst/     SKILL.md, facts.py, metrics.example.json
 trader-pelosi/      SKILL.md, ptr.py
-trader/common/      paper_engine.py, consistency.py (local validation tools)
+trader/common/      paper_engine.py, consistency.py, database.py
 trader/             config.example.json, portfolio.example.json
-trader/us/          config.example.json, portfolio.example.json
+trader/us/          __init__.py, paper_runner.py, alpaca_paper.py,
+                    config.example.json, portfolio.example.json
 trader/india/       __main__.py, cli.py, scanner.py, analyst.py, risk.py,
                     approval.py, portfolio.py, costs.py, market_data.py,
                     calendar_nse.py, config.py, ai_reviewer.py, notifier.py,
                     telegram_bot.py, zerodha_sim.py, Dockerfile,
                     docker-compose.yml, .env.example, OCI_DEPLOY.md,
                     config.example.json, portfolio.example.json
-tests/              unittest suite + offline fixtures (test_india_trading.py, test_india_cloud.py)
+trader/web/         __main__.py, server.py, service.py, ui.py
+trader/render/      Dockerfile, render.yaml, requirements.txt, .env.example,
+                    RENDER_DEPLOY.md
+tests/              unittest & pytest suite + offline fixtures
+.github/workflows/  ci.yml
 ```
 
 MIT. Made by [Jake Schincariol](https://opusjake.ai).

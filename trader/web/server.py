@@ -168,6 +168,18 @@ def make_handler(service, auth_cfg):
                     return self._redirect("/", extra_headers={"Set-Cookie": cookie})
                 return self._send_html(401, render_login_html("Invalid password."))
 
+            if path == "/logout":
+                is_https = (
+                    str(self.headers.get("X-Forwarded-Proto") or "").lower() == "https"
+                    or os.environ.get("RENDER", "").strip().lower() in ("1", "true", "yes")
+                )
+                sec_attr = "; Secure" if is_https else ""
+                expired_cookie = (
+                    "dts_session=; Path=/; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; "
+                    "HttpOnly; SameSite=Lax%s" % sec_attr
+                )
+                return self._redirect("/login", extra_headers={"Set-Cookie": expired_cookie})
+
             if path == "/telegram/webhook":
                 try:
                     update = json.loads(raw_body.decode("utf-8") or "{}")

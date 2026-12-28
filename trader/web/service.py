@@ -236,6 +236,38 @@ class DualMarketService(object):
             us_pending = [t for t in us["tickets"] if t.get("status") == "PENDING_APPROVAL"]
             us_sigs_today = [s for s in us["signals"] if s.get("date_et") == today_et][-12:]
 
+            def _data_status(scans_list, provider_obj, ts_key):
+                prov_name = getattr(provider_obj, "name", "unknown")
+                if not scans_list:
+                    is_delayed = "yahoo" in str(prov_name).lower()
+                    return {
+                        "provider": prov_name,
+                        "status": "NO_SCAN_YET",
+                        "delayed": is_delayed,
+                        "feed_note": (
+                            "Delayed / Unofficial Yahoo Finance 1h bars (completed candles only)"
+                            if is_delayed
+                            else "Deterministic offline fixture provider"
+                        ),
+                        "last_scan_at": None,
+                        "error_count": 0,
+                    }
+                last = scans_list[-1]
+                active_prov = last.get("provider") or prov_name
+                is_delayed = "yahoo" in str(active_prov).lower()
+                return {
+                    "provider": active_prov,
+                    "status": last.get("status") or "OK",
+                    "delayed": is_delayed,
+                    "feed_note": (
+                        "Delayed / Unofficial Yahoo Finance 1h bars (completed candles only)"
+                        if is_delayed
+                        else "Deterministic offline fixture data"
+                    ),
+                    "last_scan_at": last.get(ts_key),
+                    "error_count": len(last.get("errors") or []),
+                }
+
             return {
                 "paper": True,
                 "live_enabled": False,
@@ -249,6 +281,7 @@ class DualMarketService(object):
                     "market_open": ind_open,
                     "market_status": ind_why,
                     "paused": self._get_paused("india"),
+                    "data_status": _data_status(ind["scans"], self.india_provider, "timestamp_ist"),
                     "summary": ind_sum,
                     "pending_tickets": ind_pending,
                     "recent_signals": ind_sigs_today,
@@ -262,6 +295,7 @@ class DualMarketService(object):
                     "market_open": us_open,
                     "market_status": us_why,
                     "paused": self._get_paused("us"),
+                    "data_status": _data_status(us["scans"], self.us_provider, "timestamp_et"),
                     "summary": us_sum,
                     "pending_tickets": us_pending,
                     "recent_signals": us_sigs_today,

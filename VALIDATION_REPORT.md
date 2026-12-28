@@ -1,6 +1,6 @@
 # Release validation report
 
-Validation date: 2026-12-07
+Validation date: 2026-12-28 (Dual-Market Release Audit)
 
 ## India NSE Paper Trading System
 
@@ -66,11 +66,20 @@ Additional India CLI commands:
 - Local paper simulation uses Zerodha NSE Delivery & Intraday statutory/brokerage charges (`cost_model.enabled: true`, `slippage_bps: 0.0`) at completed 1-hour candle close prices. Partial fills, market impact, and intrabar tick slippage are not simulated unless `slippage_bps` is explicitly configured.
 - No live broker connection or intraday real-time tick stop-order execution exists (exits trigger only on completed 1-hour candle evaluations or manual `approve` / `scan`).
 
-## Software checks
+## Dual-Market Web Dashboard, US Equities & Render/Neon Deployment
 
-- `PYTHONPATH=tests python3 -m unittest tests.test_india_trading tests.test_india_cloud tests.test_repo -q`: **56 passed, 0 failed** (including **45 India + cloud tests**); `python3 -m pytest -o cache_dir=/tmp/day_trader_pytest_cache tests/test_india_trading.py tests/test_india_cloud.py tests/test_repo.py`: **56 passed**.
-- `python3 -m unittest discover -s tests -q`: **384 passed, 0 failed**; `python3 -m pytest -o cache_dir=/tmp/day_trader_pytest_cache -q`: **390 passed, 16 subtests passed, 0 failed**.
-- All existing US/NYSE tests (`trader-risk/check.py`, `trader-broker/ticket.py`, `trader/common/paper_engine.py`, `tests/test_repo.py`) remain intact and passing.
+- `trader/common/database.py`: Added `PostgresStore` (Neon-compatible SSL enforcement, cold-wake retry, `FOR UPDATE` single-use approval locking, atomic `save_portfolio(..., only_if_absent=True)`, exception credential redaction) and `SQLiteStore`, plus idempotent `migrate_local_json_to_store(...)`.
+- `trader/us/paper_runner.py`: Added NYSE/NASDAQ DST/early-close calendar, 1h completed candle parser (`YahooUSProvider` with bounded exponential backoff, `OfflineUSProvider`), USD risk limits (`$53.74` virtual capital, `$0.50` max loss/trade, `$1.07` daily cap, no shorting), `scan_us_once`, and `execute_us_decision`.
+- `trader/web/` (`__main__.py`, `server.py`, `service.py`, `ui.py`): Added non-blocking `ThreadingHTTPServer`, `POST /login` / `POST /logout` + Sign Out UI, `/healthz` DB startup gate, separate India (`INR`) and US (`USD`) mobile views with Today's Signals, Recent Scans, delayed/offline data-source indicators, fail-closed `TELEGRAM_WEBHOOK_SECRET` verification, `CRON_SECRET` single-pass cron ticks, and per-channel notification retry tracking (`trader/india/notifier.py`).
+- `trader/render/` (`Dockerfile`, `render.yaml`, `requirements.txt`, `.env.example`, `RENDER_DEPLOY.md`): Added free-tier Render + Neon deployment manifests kept separate from OCI Always Free docs (`trader/india/OCI_DEPLOY.md`).
+- `.github/workflows/ci.yml`: Added CI workflow running `compileall`, `unittest`, `pytest`, and paper-only invariant assertions across Python 3.12 and 3.13.
+
+## Software checks (Current)
+
+- `python3 -m compileall -q trader tests`: exit `0`.
+- `PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s tests -q`: **395 passed, 0 failed**.
+- `PYTHONDONTWRITEBYTECODE=1 python3 -m pytest -o cache_dir=/tmp/day_trader_pytest_cache -q`: **401 passed, 16 subtests passed, 0 failed**.
+- All existing India CLI/cloud tests and US/NYSE skill tests (`trader-risk/check.py`, `trader-broker/ticket.py`, `trader/common/paper_engine.py`, `tests/test_repo.py`) remain intact and passing.
 - The paper executor is local-only. It does not connect to Alpaca, Zerodha,
   Interactive Brokers, or another brokerage; the result-tracking command is
   disabled.

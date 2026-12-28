@@ -931,6 +931,145 @@ class DualMarketWebAndRenderTests(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_logout_dashboard_signals_delay_badge_and_us_cron_concurrency(self):
+        import http.client
+        from trader.india.market_data import YahooIndiaProvider
+        from trader.us.paper_runner import YahooUSProvider
+        from trader.web.ui import render_dashboard_html
+
+        # 1. Delayed data status indicator with Yahoo providers before any scan
+        svc_yahoo = DualMarketService(
+            store=SQLiteStore(self.root / "yahoo_meta.db"),
+            india_paths=self.ind_paths,
+            us_paths=self.us_paths,
+            india_provider=YahooIndiaProvider(),
+            us_provider=YahooUSProvider(),
+        )
+        snap_y = svc_yahoo.dashboard_snapshot(now_utc=parse_now("2026-12-07 10:20"))
+        self.assertTrue(snap_y["india"]["data_status"]["delayed"])
+        self.assertEqual(snap_y["india"]["data_status"]["status"], "NO_SCAN_YET")
+        self.assertTrue(snap_y["us"]["data_status"]["delayed"])
+        html_y = render_dashboard_html(snap_y)
+        self.assertIn("DELAYED FEED", html_y)
+        self.assertIn("Delayed / Unofficial Yahoo Finance 1h bars", html_y)
+
+        # 2. Offline scan populates Today's Signals, Recent Scans, Sign Out button, and separate INR/USD sections
+        svc = self._service()
+        ind_time = parse_now("2026-12-07 10:20")
+        us_time = parse_us_now("2026-12-07 10:35")
+        svc.manual_scan("india", allow_closed=False, notify=False, now_utc=ind_time)
+        svc.manual_scan("us", allow_closed=False, notify=False, now_utc=us_time)
+
+        snap = svc.dashboard_snapshot(now_utc=us_time)
+        self.assertFalse(snap["india"]["data_status"]["delayed"])
+        self.assertEqual(snap["india"]["data_status"]["status"], "OK")
+        self.assertFalse(snap["us"]["data_status"]["delayed"])
+        self.assertEqual(snap["us"]["data_status"]["status"], "OK")
+
+        html_dash = render_dashboard_html(snap)
+        for expected in (
+            'action="/logout"',
+            "Sign Out",
+            "India NSE (INR)",
+            "US Equities (USD)",
+            "Today's India Signals",
+            "Recent India Scans",
+            "Today's US Signals",
+            "Recent US Scans",
+            "OFFLINE / TEST",
+            "RELIANCE",
+            "AAPL",
+        ):
+            self.assertIn(expected, html_dash)
+
+        # 3. Secure POST /logout clears session cookie and rejects GET /logout CSRF
+        srv = create_http_server(svc, WebAuthConfig(dashboard_password="dash-pass-123"), host="127.0.0.1", port=0)
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            port = srv.server_address[1]
+
+            def raw_req(method, path, body="", headers=None):
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                conn.request(method, path, body=body, headers=headers or {})
+                resp = conn.getresponse()
+                data = resp.read().decode("utf-8", "replace")
+                hdrs = dict(resp.getheaders())
+                conn.close()
+                return resp.status, hdrs, data
+
+            # Login -> valid cookie
+            st_in, hdr_in, _ = raw_req(
+                "POST", "/login",
+                body="password=dash-pass-123",
+                headers={"Content-Type": "application/x-www-form-urlencoded"},
+            )
+            self.assertEqual(st_in, 303)
+            set_cookie = hdr_in.get("Set-Cookie") or hdr_in.get("set-cookie") or ""
+            cookie_val = set_cookie.split(";", 1)[0]
+            self.assertTrue(cookie_val.startswith("dts_session="))
+
+            # Authenticated GET / succeeds; GET /logout does NOT clear session (returns 404)
+            st_home, _, body_home = raw_req("GET", "/", headers={"Cookie": cookie_val})
+            self.assertEqual(st_home, 200)
+            self.assertIn('action="/logout"', body_home)
+            st_get_out, _, _ = raw_req("GET", "/logout", headers={"Cookie": cookie_val})
+            self.assertEqual(st_get_out, 404)
+
+            # POST /logout under HTTPS/Render clears cookie with Max-Age=0 + Secure + redirects to /login
+            st_out, hdr_out, _ = raw_req(
+                "POST", "/logout",
+                headers={"Cookie": cookie_val, "X-Forwarded-Proto": "https"},
+            )
+            self.assertEqual(st_out, 303)
+            self.assertEqual(hdr_out.get("Location") or hdr_out.get("location"), "/login")
+            cleared_hdr = hdr_out.get("Set-Cookie") or hdr_out.get("set-cookie") or ""
+            self.assertIn("dts_session=;", cleared_hdr)
+            self.assertIn("Max-Age=0", cleared_hdr)
+            self.assertIn("HttpOnly", cleared_hdr)
+            self.assertIn("Secure", cleared_hdr)
+
+            # Re-sending cleared cookie cannot access protected routes
+            cleared_pair = cleared_hdr.split(";", 1)[0]
+            st_after, hdr_after, _ = raw_req("GET", "/", headers={"Cookie": cleared_pair})
+            self.assertEqual(st_after, 303)
+            self.assertEqual(hdr_after.get("Location") or hdr_after.get("location"), "/login")
+            st_api_after, _, _ = raw_req("GET", "/api/dashboard", headers={"Cookie": cleared_pair})
+            self.assertEqual(st_api_after, 401)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+        # 4. Concurrent US cron_tick calls on same completed slot prevent overlapping duplicate scans
+        svc_conc = DualMarketService(
+            store=SQLiteStore(self.root / "us_cron_conc.db"),
+            india_paths=IndiaPaths(self.root / "ind_c"),
+            us_paths=USPaths(self.root / "us_c"),
+            india_provider=OfflineIndiaProvider(self.ind_fx),
+            us_provider=OfflineUSProvider(self.us_fx),
+            notify_urlopen_fn=self.fake_urlopen,
+        )
+        barrier = threading.Barrier(4)
+        outcomes = []
+        lock = threading.Lock()
+
+        def run_cron():
+            barrier.wait(timeout=5)
+            res = svc_conc.cron_tick(now_utc=us_time, notify=False)
+            with lock:
+                outcomes.append(res["us"]["status"])
+
+        ths = [threading.Thread(target=run_cron) for _ in range(4)]
+        for th in ths:
+            th.start()
+        for th in ths:
+            th.join(timeout=10)
+
+        self.assertEqual(outcomes.count("OK"), 1, outcomes)
+        self.assertEqual(outcomes.count("DUPLICATE_SLOT_SKIPPED"), 3, outcomes)
+        snap_c = svc_conc.dashboard_snapshot(now_utc=us_time)
+        self.assertEqual(len(snap_c["us"]["pending_tickets"]), 1)
+
 
 if __name__ == "__main__":
     unittest.main()
